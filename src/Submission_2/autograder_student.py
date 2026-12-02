@@ -731,7 +731,7 @@ def main():
     print(f"Phase 3 (Transitions): ~{tier3_time:.1f}s")
     print("="*70)
 
-    print("\n✅ Local tests completed!")
+    print("\nLocal tests completed!")
     print("   Review any failures above and fix your implementation.")
     print("   When ready, submit to Gradescope for official evaluation.\n")
 
