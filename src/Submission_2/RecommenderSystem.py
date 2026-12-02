@@ -23,6 +23,15 @@ import heapq
 from collections import defaultdict
 from datetime import datetime
 
+# Paràmetres ajustables (Fase 2 i Fase 3)
+K_GRAPH = 10            # Veïns per node al graf de transicions (Fase 3)
+COST_MODE = "linear"    # Cost de l'aresta
+SYMMETRIC = False       # Si és True, afegeix també l'aresta inversa al graf
+N_TOP_DIMS = 12         # Dimensions dominants indexades per vector
+N_CANDIDATES = 400      # Candidats per node durant el preprocés
+K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10)
+PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2
+
 
 class Gallery:
     """Classe mínima de Gallery per retornar resultats a find_similar_images."""
@@ -64,7 +73,7 @@ class RecommenderSystem:
 
         self.vectors = raw_data["vectors"] if "vectors" in raw_data else raw_data
 
-        # Estructures internes d'optimització 
+        # Estructures internes d'optimització
         self._keys = []
         self._key_to_idx = {}
         self._uuid_to_idx = {}
@@ -72,6 +81,8 @@ class RecommenderSystem:
         self._norm_img_vecs = []
         self._dim_buckets = defaultdict(list)
         self._graph = None
+        self._neighbors = None  # Veïns ordenats (similitud descendent) de cada node.
+        self._topk = {}  # Top-k precalculat de cada node per a la Fase 2.
         self._preprocessed = False
 
     def _register_id_mappings(self) -> None:
@@ -140,9 +151,9 @@ class RecommenderSystem:
 
             self._norm_img_vecs[i] = norm_vec
 
-            # Indexem les 12 dimensions dominants (+ i -) per evitar força bruta en Fase 2
+            # Indexem les dimensions dominants (+ i -) per evitar força bruta en Fase 2
             top_dims = heapq.nlargest(
-                12,
+                N_TOP_DIMS,
                 range(len(norm_vec)),
                 key=lambda d: abs(norm_vec[d])
             )
@@ -150,8 +161,9 @@ class RecommenderSystem:
                 sign = 1 if norm_vec[d] >= 0.0 else -1
                 self._dim_buckets[(d, sign)].append(i)
 
-        # Preconstruïm el graf de similitud k-NN per a la Fase 3
-        self._build_similarity_graph(k_neighbors=18)
+        # Precalculem els veïns de cada imatge (Fase 2) i el graf de similitud k-NN (Fase 3)
+        self._build_neighbors()
+        self._build_similarity_graph()
         self._preprocessed = True
 
     @staticmethod
@@ -184,7 +196,7 @@ class RecommenderSystem:
         # Calcular dot producto
         dot = sum(a * b for a, b in zip(vec_a, vec_b))
 
-        # calcular magnituds 
+        # calcular magnituds
         norm_a = sum(a * a for a in vec_a) ** 0.5
         norm_b = sum(b * b for b in vec_b) ** 0.5
 
@@ -195,6 +207,56 @@ class RecommenderSystem:
     def _dot_normalized(v1, v2) -> float:
         """Producte escalar directe per a vectors pre-normalitzats."""
         return sum(a * b for a, b in zip(v1, v2))
+
+    def _build_neighbors(self) -> None:
+        """Calcula per a cada node els veïns més similars, ordenats de major a menor similitud."""
+        if self._neighbors is not None:
+            return
+
+        n = len(self._keys)
+        self._neighbors = [[] for _ in range(n)]
+        self._topk = {}
+        vecs = self._norm_img_vecs
+        dot = self._dot_normalized
+        k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
+
+        for i in range(n):
+            v_i = vecs[i]
+            if v_i is None:
+                continue
+
+            # Filtrar candidats prometedors mitjançant l'índex de coordenades dominants
+            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(v_i)), key=lambda d: abs(v_i[d]))
+            cand_counts = defaultdict(int)
+            for d in top_dims:
+                sign = 1 if v_i[d] >= 0.0 else -1
+                for c in self._dim_buckets.get((d, sign), ()):
+                    if c != i:
+                        cand_counts[c] += 1
+
+            if len(cand_counts) >= k_store:
+                candidates = heapq.nlargest(N_CANDIDATES, cand_counts.keys(), key=lambda c: cand_counts[c])
+            else:
+                candidates = [j for j in range(n) if j != i]
+
+            # Similitud exacta només sobre els candidats seleccionats
+            nbrs = heapq.nlargest(
+                k_store,
+                ((dot(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
+                key=lambda x: x[0]
+            )
+            self._neighbors[i] = nbrs
+            self._topk[i] = [c for _, c in nbrs[:PRECOMPUTED_TOPK]]
+
+    def _ids_from_indexes(self, idx_list, use_image_id_format):
+        """Converteix índexs interns en identificadors (UUID d'ImageID o nom d'arxiu)."""
+        result_ids = []
+        for idx in idx_list:
+            if use_image_id_format and idx in self._idx_to_uuid:
+                result_ids.append(self._idx_to_uuid[idx])
+            else:
+                result_ids.append(self._keys[idx])
+        return result_ids
 
     def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
         """
@@ -222,7 +284,18 @@ class RecommenderSystem:
         if q_vec is None:
             return gallery
 
-        # Filtrar candidats prometedors mitjançant l'índex de coordenades dominants
+        use_image_id_format = (
+            str(query_uuid) in self._uuid_to_idx
+            and str(query_uuid) not in self._key_to_idx
+        )
+
+        # Camí ràpid: el top-k ja s'ha precalculat durant el preprocés
+        pre = self._topk.get(q_idx)
+        if pre is not None and k <= len(pre):
+            gallery.images = self._ids_from_indexes(pre[:k], use_image_id_format)
+            return gallery
+
+        # Camí de reserva (k gran): filtrar candidats mitjançant l'índex de coordenades dominants
         top_q_dims = heapq.nlargest(14, range(len(q_vec)), key=lambda d: abs(q_vec[d]))
         candidate_counts = defaultdict(int)
         for d in top_q_dims:
@@ -252,57 +325,38 @@ class RecommenderSystem:
         #  Top-k ordenat de major a menor similitud
         top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
 
-        use_image_id_format = (
-            str(query_uuid) in self._uuid_to_idx
-            and str(query_uuid) not in self._key_to_idx
-        )
-        result_ids = []
-        for _, idx in top_k:
-            if use_image_id_format and idx in self._idx_to_uuid:
-                result_ids.append(self._idx_to_uuid[idx])
-            else:
-                result_ids.append(self._keys[idx])
-
-        gallery.images = result_ids
+        gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
 
-    def _build_similarity_graph(self, k_neighbors: int = 18) -> None:
+    @staticmethod
+    def _edge_cost(sim: float) -> float:
+        """Cost d'una aresta del graf segons COST_MODE."""
+        if COST_MODE == "hops":
+            return 1.0
+        if COST_MODE == "squared":
+            return (1.0 - sim) ** 2 + 1e-4
+        return max(0.0, 1.0 - sim) + 1e-6
+
+    def _build_similarity_graph(self) -> None:
         """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
         if self._graph is not None:
             return
 
         n = len(self._keys)
-        self._graph = [[] for _ in range(n)]
-        vecs = self._norm_img_vecs
-        dot = self._dot_normalized
+        edges = [dict() for _ in range(n)]
 
+        # Cada node es connecta amb els seus K_GRAPH veïns més similars
         for i in range(n):
-            v_i = vecs[i]
-            if v_i is None:
-                continue
+            for sim, j in self._neighbors[i][:K_GRAPH]:
+                if sim <= 0.0:
+                    continue
+                cost = self._edge_cost(sim)
+                if j not in edges[i] or cost < edges[i][j]:
+                    edges[i][j] = cost
+                if SYMMETRIC and (i not in edges[j] or cost < edges[j][i]):
+                    edges[j][i] = cost
 
-            top_dims = heapq.nlargest(12, range(len(v_i)), key=lambda d: abs(v_i[d]))
-            cand_counts = defaultdict(int)
-            for d in top_dims:
-                sign = 1 if v_i[d] >= 0.0 else -1
-                for c in self._dim_buckets.get((d, sign), ()):
-                    if c != i:
-                        cand_counts[c] += 1
-
-            candidates = heapq.nlargest(250, cand_counts.keys(), key=lambda c: cand_counts[c])
-            if len(candidates) < k_neighbors:
-                candidates = [j for j in range(n) if j != i]
-
-            nbrs = heapq.nlargest(
-                k_neighbors,
-                ((dot(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
-                key=lambda x: x[0]
-            )
-
-            for sim, nbr_idx in nbrs:
-                if sim > 0.0:
-                    cost = (1.0 - sim) ** 2 + 1e-4
-                    self._graph[i].append((nbr_idx, cost))
+        self._graph = [list(e.items()) for e in edges]
 
     def _get_prompt_by_idx(self, idx: int) -> str:
         """Obté el prompt original d'una imatge des d'ImageData."""
@@ -329,6 +383,39 @@ class RecommenderSystem:
                         return p
 
         return ""
+
+    def _shortest_path(self, start_idx: int, goal_idx: int):
+        """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
+        dist = {start_idx: 0.0}
+        prev = {}
+        pq = [(0.0, start_idx)]
+        graph = self._graph
+
+        while pq:
+            d, u = heapq.heappop(pq)
+
+            if u == goal_idx:
+                break
+
+            if d > dist.get(u, float("inf")):
+                continue
+
+            for v, w in graph[u]:
+                nd = d + w
+                if nd < dist.get(v, float("inf")):
+                    dist[v] = nd
+                    prev[v] = u
+                    heapq.heappush(pq, (nd, v))
+
+        if goal_idx not in dist:
+            return None
+
+        # Reconstrueix el camí des del destí fins a l'origen
+        path = [goal_idx]
+        while path[-1] != start_idx:
+            path.append(prev[path[-1]])
+        path.reverse()
+        return path
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         """
@@ -358,45 +445,10 @@ class RecommenderSystem:
             p = self._get_prompt_by_idx(start_idx)
             return [p] if p else []
 
-        if self._graph is None:
-            self._build_similarity_graph(k_neighbors=18)
-
-        goal_vec = self._norm_img_vecs[goal_idx]
-        vecs = self._norm_img_vecs
-        dot = self._dot_normalized
-
-        # Cerca amb A* sobre el graf de veïns propers
-        pq = [(0.0, 0.0, start_idx)]
-        best_g = {start_idx: 0.0}
-        came_from = {}
-
-        while pq:
-            _, g_cost, curr = heapq.heappop(pq)
-
-            if curr == goal_idx:
-                break
-
-            if g_cost > best_g.get(curr, float("inf")):
-                continue
-
-            for nxt, edge_cost in self._graph[curr]:
-                new_g = g_cost + edge_cost
-                if new_g < best_g.get(nxt, float("inf")):
-                    best_g[nxt] = new_g
-                    came_from[nxt] = curr
-                    sim_goal = dot(vecs[nxt], goal_vec) if (vecs[nxt] and goal_vec) else 0.0
-                    h_cost = max(0.0, (1.0 - sim_goal) ** 2)
-                    heapq.heappush(pq, (new_g + h_cost, new_g, nxt))
-
-        if goal_idx not in came_from:
+        # Cerca del camí més curt sobre el graf de veïns propers
+        path_indices = self._shortest_path(start_idx, goal_idx)
+        if path_indices is None:
             path_indices = [start_idx, goal_idx]
-        else:
-            path_indices = []
-            curr = goal_idx
-            while curr is not None:
-                path_indices.append(curr)
-                curr = came_from.get(curr)
-            path_indices.reverse()
 
         prompts = []
         for idx in path_indices:
