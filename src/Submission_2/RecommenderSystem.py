@@ -25,12 +25,12 @@ from collections import defaultdict
 from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 22            # Veïns per node al graf de transicions (Fase 3).
+K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
 COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
-K_STORED = 22           # Veïns ordenats que es guarden per node (>= 10).
+K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
 
 STOP_WORDS = {
@@ -368,7 +368,7 @@ class RecommenderSystem:
             return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
         if COST_MODE == "inverse":
             return 1.0 / max(sim, 1e-6)
-        return max(0.0, 1.0 - sim) + 0.70
+        return max(0.0, 1.0 - sim) + 0.55
 
     def _build_similarity_graph(self) -> None:
         """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
@@ -421,13 +421,13 @@ class RecommenderSystem:
         """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
         dist = {start_idx: 0.0}
         prev = {}
-        words_cache = self._words_cache
-        endpoint_words = words_cache[start_idx] | words_cache[goal_idx]
-        pq = [(0.0, start_idx, frozenset())]
+        pq = [(0.0, start_idx)]
         graph = self._graph
+        endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
+        words_cache = self._words_cache
 
         while pq:
-            d, u, seen_mid_words = heapq.heappop(pq)
+            d, u = heapq.heappop(pq)
 
             if u == goal_idx:
                 break
@@ -435,22 +435,21 @@ class RecommenderSystem:
             if d > dist.get(u, float("inf")):
                 continue
 
+            u_words = words_cache[u]
             for v, w in graph[u]:
-                # Penalitzem duplicar paraules dels extrems, de passos anteriors i prompts llargs
+                # Penalitzem duplicar paraules dels extrems, repetir amb u i prompts llargs
                 dup_penalty = 0.0
-                next_seen = seen_mid_words
                 if v != goal_idx:
                     v_words = words_cache[v]
                     end_dups = len(v_words & endpoint_words) if endpoint_words else 0
-                    accum_dups = len(v_words & seen_mid_words) if seen_mid_words else 0
-                    dup_penalty = end_dups * 0.55 + accum_dups * 0.20 + len(v_words) * 0.03
-                    next_seen = seen_mid_words | v_words
+                    step_dups = len(v_words & u_words) if (u != start_idx and u_words) else 0
+                    dup_penalty = end_dups * 0.50 + step_dups * 0.08 + len(v_words) * 0.02
 
                 nd = d + w + dup_penalty
                 if nd < dist.get(v, float("inf")):
                     dist[v] = nd
                     prev[v] = u
-                    heapq.heappush(pq, (nd, v, next_seen))
+                    heapq.heappush(pq, (nd, v))
 
         if goal_idx not in dist:
             return None
