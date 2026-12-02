@@ -1,4 +1,3 @@
-
 # -*- coding: utf-8 -*-
 """
 RecommenderSystem.py - Student Template for Image Recommendation System
@@ -27,7 +26,7 @@ from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
 K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
-COST_MODE = "linear"    # Cost de l'aresta
+COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
@@ -418,11 +417,33 @@ class RecommenderSystem:
 
     def _shortest_path(self, start_idx: int, goal_idx: int):
         """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
+        graph = self._graph
+        endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
+
+        # 1. Comprovem si existeix un node pont directe (camí de 3 passos) dins del graf k-NN
+        goal_in_costs = {}
+        for u in range(len(graph)):
+            for v, w in graph[u]:
+                if v == goal_idx:
+                    goal_in_costs[u] = w
+
+        best_mid = None
+        best_3_cost = float("inf")
+        for mid, w1 in graph[start_idx]:
+            if mid in goal_in_costs and mid != goal_idx:
+                dup_count = len(self._words_cache[mid] & endpoint_words) if endpoint_words else 0
+                c3 = w1 + goal_in_costs[mid] + dup_count * 0.12
+                if c3 < best_3_cost:
+                    best_3_cost = c3
+                    best_mid = mid
+
+        if best_mid is not None:
+            return [start_idx, best_mid, goal_idx]
+
+        # 2. Si no hi ha pont directe a distància 2, executem Dijkstra sobre el graf k-NN
         dist = {start_idx: 0.0}
         prev = {}
         pq = [(0.0, start_idx)]
-        graph = self._graph
-        endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
 
         while pq:
             d, u = heapq.heappop(pq)
