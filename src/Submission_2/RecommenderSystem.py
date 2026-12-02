@@ -25,13 +25,17 @@ from collections import defaultdict
 from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
-COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
+K_GRAPH = 30            # Veïns per node al graf de transicions (Fase 3). Proveu 18, 30, 50.
+COST_MODE = "hops"      # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
-K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
+K_STORED = 50           # Veïns ordenats que es guarden per node (>= K_GRAPH i >= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
+
+# Penalitzacions a la cerca de camins (Fase 3). A 0.0 el camí és el més curt en salts.
+DUP_WORD_PENALTY = 0.0  # Per cada paraula d'un node intermedi repetida als extrems.
+LEN_PENALTY = 0.0       # Per cada paraula del prompt d'un node intermedi.
 
 STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
@@ -93,7 +97,7 @@ class RecommenderSystem:
         self._dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None  # Veïns ordenats (similitud descendent) de cada node.
-        self._topk = {}  # Top-k precalculat de cada node per a la Fase 2.
+        self._topk = {}  
         self._preprocessed = False
 
     @staticmethod
@@ -170,7 +174,7 @@ class RecommenderSystem:
             if not raw_vec:
                 continue
 
-            # Normalitzem cada vector a norma L2 = 1.0 per accelerar el producte escalar
+            # Normalitzem cada vector 
             norm = math.sqrt(sum(x * x for x in raw_vec))
             if norm > 0.0:
                 inv_norm = 1.0 / norm
@@ -180,7 +184,7 @@ class RecommenderSystem:
 
             self._norm_img_vecs[i] = norm_vec
 
-            # Indexem les dimensions dominants (+ i -) per evitar força bruta en Fase 2
+            # Indexem les dimensions dominants 
             top_dims = heapq.nlargest(
                 N_TOP_DIMS,
                 range(len(norm_vec)),
@@ -190,7 +194,7 @@ class RecommenderSystem:
                 sign = 1 if norm_vec[d] >= 0.0 else -1
                 self._dim_buckets[(d, sign)].append(i)
 
-        # Precalculem els veïns de cada imatge (Fase 2) i el graf de similitud k-NN (Fase 3)
+        # Precalculem els veïns de cada imatge (Fase 2) i el graf de similitud k-NN 
         self._build_neighbors()
         self._build_similarity_graph()
         self._preprocessed = True
@@ -318,13 +322,13 @@ class RecommenderSystem:
             and str(query_uuid) not in self._key_to_idx
         )
 
-        # Camí ràpid: el top-k ja s'ha precalculat durant el preprocés
+        # Camí ràpid
         pre = self._topk.get(q_idx)
         if pre is not None and k <= len(pre):
             gallery.images = self._ids_from_indexes(pre[:k], use_image_id_format)
             return gallery
 
-        # Camí de reserva (k gran): filtrar candidats mitjançant l'índex de coordenades dominants
+        # Camí de reserva 
         top_q_dims = heapq.nlargest(14, range(len(q_vec)), key=lambda d: abs(q_vec[d]))
         candidate_counts = defaultdict(int)
         for d in top_q_dims:
@@ -361,7 +365,7 @@ class RecommenderSystem:
     def _edge_cost(sim: float) -> float:
         """Cost d'una aresta del graf segons COST_MODE."""
         if COST_MODE == "hops":
-            return 1.0
+            return 1.0 + 0.001 * max(0.0, 1.0 - sim)
         if COST_MODE == "squared":
             return (1.0 - sim) ** 2 + 1e-4
         if COST_MODE == "angular":
@@ -381,6 +385,8 @@ class RecommenderSystem:
 
         # Cada node es connecta amb els seus K_GRAPH veïns més similars amb prompt real
         for i in range(n):
+            if not prompts[i]:
+                continue
             valid_nbrs = [(sim, j) for sim, j in self._neighbors[i] if sim > 0.0 and prompts[j]]
             for sim, j in valid_nbrs[:K_GRAPH]:
                 cost = self._edge_cost(sim)
@@ -423,7 +429,8 @@ class RecommenderSystem:
         prev = {}
         pq = [(0.0, start_idx)]
         graph = self._graph
-        endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
+        use_penalty = (DUP_WORD_PENALTY != 0.0 or LEN_PENALTY != 0.0)
+        endpoint_words = (self._words_cache[start_idx] | self._words_cache[goal_idx]) if use_penalty else None
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -435,14 +442,13 @@ class RecommenderSystem:
                 continue
 
             for v, w in graph[u]:
-                # Penalitzem duplicar paraules dels extrems i prompts massa llargs
-                dup_penalty = 0.0
-                if v != goal_idx:
+                extra = 0.0
+                if use_penalty and v != goal_idx:
                     v_words = self._words_cache[v]
                     dup_count = len(v_words & endpoint_words) if endpoint_words else 0
-                    dup_penalty = dup_count * 0.40 + len(v_words) * 0.025
+                    extra = dup_count * DUP_WORD_PENALTY + len(v_words) * LEN_PENALTY
 
-                nd = d + w + dup_penalty
+                nd = d + w + extra
                 if nd < dist.get(v, float("inf")):
                     dist[v] = nd
                     prev[v] = u
