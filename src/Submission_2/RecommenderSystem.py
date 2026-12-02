@@ -26,12 +26,13 @@ from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
 K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3, camí de reserva).
-COST_MODE = "linear"    # Cost de l'aresta
+COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
 K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
+DEPTH = 2               # Fase 3: profunditat del punt mig recursiu (1 -> 3 nodes, 2 -> 5, 3 -> 9).
 
 STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
@@ -92,8 +93,8 @@ class RecommenderSystem:
         self._words_cache = []
         self._dim_buckets = defaultdict(list)
         self._graph = None
-        self._neighbors = None  
-        self._topk = {}  
+        self._neighbors = None  # Veïns ordenats (similitud descendent) de cada node.
+        self._topk = {}  # Top-k precalculat de cada node per a la Fase 2.
         self._preprocessed = False
 
     @staticmethod
@@ -170,7 +171,7 @@ class RecommenderSystem:
             if not raw_vec:
                 continue
 
-            # Normalitzem cada vector 
+            # Normalitzem cada vector a norma L2 = 1.0 per accelerar el producte escalar
             norm = math.sqrt(sum(x * x for x in raw_vec))
             if norm > 0.0:
                 inv_norm = 1.0 / norm
@@ -180,7 +181,7 @@ class RecommenderSystem:
 
             self._norm_img_vecs[i] = norm_vec
 
-            # Indexem les dimensions dominants 
+            # Indexem les dimensions dominants (+ i -) per evitar força bruta en Fase 2
             top_dims = heapq.nlargest(
                 N_TOP_DIMS,
                 range(len(norm_vec)),
@@ -268,6 +269,7 @@ class RecommenderSystem:
             else:
                 candidates = [j for j in range(n) if j != i]
 
+            # Similitud exacta només sobre els candidats seleccionats
             nbrs = heapq.nlargest(
                 k_store,
                 ((dot(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
@@ -317,11 +319,13 @@ class RecommenderSystem:
             and str(query_uuid) not in self._key_to_idx
         )
 
+        # Camí ràpid: el top-k ja s'ha precalculat durant el preprocés
         pre = self._topk.get(q_idx)
         if pre is not None and k <= len(pre):
             gallery.images = self._ids_from_indexes(pre[:k], use_image_id_format)
             return gallery
 
+        # Camí de reserva (k gran): filtrar candidats mitjançant l'índex de coordenades dominants
         top_q_dims = heapq.nlargest(14, range(len(q_vec)), key=lambda d: abs(q_vec[d]))
         candidate_counts = defaultdict(int)
         for d in top_q_dims:
@@ -339,6 +343,7 @@ class RecommenderSystem:
         else:
             candidates = [i for i in range(len(self._keys)) if i != q_idx]
 
+        #  Similitud exacta només sobre els candidats seleccionats
         dot = self._dot_normalized
         vecs = self._norm_img_vecs
         scored = [
@@ -347,6 +352,7 @@ class RecommenderSystem:
             if vecs[c_idx] is not None
         ]
 
+        #  Top-k ordenat de major a menor similitud
         top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
 
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
@@ -374,6 +380,7 @@ class RecommenderSystem:
         edges = [dict() for _ in range(n)]
         prompts = self._prompts_cache
 
+        # Cada node es connecta amb els seus K_GRAPH veïns més similars amb prompt real
         for i in range(n):
             valid_nbrs = [(sim, j) for sim, j in self._neighbors[i] if sim > 0.0 and prompts[j]]
             for sim, j in valid_nbrs[:K_GRAPH]:
@@ -429,6 +436,7 @@ class RecommenderSystem:
                 continue
 
             for v, w in graph[u]:
+                # Penalitzem duplicar paraules dels extrems i prompts massa llargs
                 dup_penalty = 0.0
                 if v != goal_idx:
                     v_words = self._words_cache[v]
@@ -444,19 +452,21 @@ class RecommenderSystem:
         if goal_idx not in dist:
             return None
 
+        # Reconstrueix el camí des del destí fins a l'origen
         path = [goal_idx]
         while path[-1] != start_idx:
             path.append(prev[path[-1]])
         path.reverse()
         return path
 
-    def _best_midpoint(self, start_idx: int, goal_idx: int):
+    def _best_midpoint(self, a_idx: int, b_idx: int, used):
         """
-        Node intermedi que maximitza sim(origen, c) + sim(destí, c) amb embeddings d'imatge.
-        Com que els vectors estan normalitzats: sim(a,c) + sim(b,c) = (va + vb) . vc.
+        Node que maximitza sim(a, c) + sim(b, c) amb embeddings d'imatge.
+        Amb vectors normalitzats: sim(a,c) + sim(b,c) = (va + vb) . vc.
+        Exclou els nodes de 'used' i els que no tenen prompt.
         """
-        va = self._norm_img_vecs[start_idx]
-        vb = self._norm_img_vecs[goal_idx]
+        va = self._norm_img_vecs[a_idx]
+        vb = self._norm_img_vecs[b_idx]
         if va is None or vb is None:
             return None
 
@@ -467,7 +477,7 @@ class RecommenderSystem:
         best_idx = None
         best_score = -float("inf")
         for c in range(len(vecs)):
-            if c == start_idx or c == goal_idx:
+            if c in used:
                 continue
             vc = vecs[c]
             if vc is None:
@@ -480,6 +490,18 @@ class RecommenderSystem:
                 best_score = score
                 best_idx = c
         return best_idx
+
+    def _midpoint_chain(self, a_idx: int, b_idx: int, depth: int, used):
+        """Retorna la llista ordenada de nodes intermedis entre a i b (sense extrems)."""
+        if depth <= 0:
+            return []
+        m = self._best_midpoint(a_idx, b_idx, used)
+        if m is None:
+            return []
+        used.add(m)
+        left = self._midpoint_chain(a_idx, m, depth - 1, used)
+        right = self._midpoint_chain(m, b_idx, depth - 1, used)
+        return left + [m] + right
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         """
@@ -509,11 +531,17 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
+        # Camí principal: punt mig recursiu entre origen i destí
         path_indices = None
-        mid_idx = self._best_midpoint(start_idx, goal_idx)
-        if mid_idx is not None:
-            path_indices = [start_idx, mid_idx, goal_idx]
+        try:
+            used = {start_idx, goal_idx}
+            inner = self._midpoint_chain(start_idx, goal_idx, DEPTH, used)
+            if inner:
+                path_indices = [start_idx] + inner + [goal_idx]
+        except Exception:
+            path_indices = None
 
+        # Reserva: camí més curt pel graf k-NN
         if path_indices is None:
             path_indices = self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
