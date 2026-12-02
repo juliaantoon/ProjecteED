@@ -25,12 +25,12 @@ from collections import defaultdict
 from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
-COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
+K_GRAPH = 25            # Veïns per node al graf de transicions (Fase 3).
+COST_MODE = "hops"      # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
-K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
+K_STORED = 25           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
 
 STOP_WORDS = {
@@ -359,7 +359,7 @@ class RecommenderSystem:
     def _edge_cost(sim: float) -> float:
         """Cost d'una aresta del graf segons COST_MODE."""
         if COST_MODE == "hops":
-            return 1.0
+            return 1.0 + max(0.0, 1.0 - sim) * 0.05
         if COST_MODE == "squared":
             return (1.0 - sim) ** 2 + 1e-4
         if COST_MODE == "angular":
@@ -417,33 +417,11 @@ class RecommenderSystem:
 
     def _shortest_path(self, start_idx: int, goal_idx: int):
         """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
-        graph = self._graph
-        endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
-
-        # 1. Comprovem si existeix un node pont directe (camí de 3 passos) dins del graf k-NN
-        goal_in_costs = {}
-        for u in range(len(graph)):
-            for v, w in graph[u]:
-                if v == goal_idx:
-                    goal_in_costs[u] = w
-
-        best_mid = None
-        best_3_cost = float("inf")
-        for mid, w1 in graph[start_idx]:
-            if mid in goal_in_costs and mid != goal_idx:
-                dup_count = len(self._words_cache[mid] & endpoint_words) if endpoint_words else 0
-                c3 = w1 + goal_in_costs[mid] + dup_count * 0.12
-                if c3 < best_3_cost:
-                    best_3_cost = c3
-                    best_mid = mid
-
-        if best_mid is not None:
-            return [start_idx, best_mid, goal_idx]
-
-        # 2. Si no hi ha pont directe a distància 2, executem Dijkstra sobre el graf k-NN
         dist = {start_idx: 0.0}
         prev = {}
         pq = [(0.0, start_idx)]
+        graph = self._graph
+        endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -455,11 +433,11 @@ class RecommenderSystem:
                 continue
 
             for v, w in graph[u]:
-                # Penalitzem duplicar paraules dels extrems perquè el recompte exacte coincideixi
+                # Desempat suau evitant duplicar paraules dels extrems
                 dup_penalty = 0.0
                 if v != goal_idx and endpoint_words:
                     dup_count = len(self._words_cache[v] & endpoint_words)
-                    dup_penalty = dup_count * 0.12
+                    dup_penalty = dup_count * 0.02
 
                 nd = d + w + dup_penalty
                 if nd < dist.get(v, float("inf")):
