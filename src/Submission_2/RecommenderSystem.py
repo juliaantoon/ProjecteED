@@ -19,18 +19,26 @@ Phases:
 
 import json
 import math
+import re
 import heapq
 from collections import defaultdict
 from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 10            # Veïns per node al graf de transicions (Fase 3).
-COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
+K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
+COST_MODE = "linear"    # Cost de l'aresta
 SYMMETRIC = False       # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
 K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
+
+STOP_WORDS = {
+    "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for",
+    "of", "with", "by", "from", "as", "is", "was", "are", "were", "be",
+    "been", "being", "have", "has", "had", "do", "does", "did", "it",
+    "its", "this", "that", "these", "those", "into", "over", "under"
+}
 
 
 class Gallery:
@@ -79,11 +87,33 @@ class RecommenderSystem:
         self._uuid_to_idx = {}
         self._idx_to_uuid = {}
         self._norm_img_vecs = []
+        self._norm_txt_vecs = []
+        self._prompts_cache = []
+        self._keywords_cache = []
         self._dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None  # Veïns ordenats (similitud descendent) de cada node.
         self._topk = {}  # Top-k precalculat de cada node per a la Fase 2.
         self._preprocessed = False
+
+    @staticmethod
+    def _extract_keywords(text: str) -> set:
+        """Extreu paraules clau significatives sense stop words."""
+        if not text or text == "None":
+            return set()
+        tokens = re.findall(r"[a-z0-9]+", text.lower())
+        return {t for t in tokens if len(t) > 2 and t not in STOP_WORDS}
+
+    @staticmethod
+    def _normalize(raw_vec):
+        """Normalitza un vector a norma L2 = 1.0."""
+        if not raw_vec:
+            return None
+        norm = math.sqrt(sum(x * x for x in raw_vec))
+        if norm > 0.0:
+            inv_norm = 1.0 / norm
+            return tuple(x * inv_norm for x in raw_vec)
+        return None
 
     def _register_id_mappings(self) -> None:
         """Connecta els noms d'arxiu de clip_vectors.json amb els UUIDs d'ImageID."""
@@ -134,10 +164,21 @@ class RecommenderSystem:
             return
 
         self._norm_img_vecs = [None] * n
+        self._norm_txt_vecs = [None] * n
+        self._prompts_cache = [""] * n
+        self._keywords_cache = [set() for _ in range(n)]
         self._dim_buckets.clear()
 
         for i, key in enumerate(self._keys):
-            raw_vec = self.vectors[key].get("image_embedding")
+            entry = self.vectors[key]
+            raw_vec = entry.get("image_embedding")
+
+            # Pre-cachegem prompts i paraules clau per a la Fase 3
+            prompt_str = self._get_prompt_by_idx(i)
+            self._prompts_cache[i] = prompt_str
+            self._keywords_cache[i] = self._extract_keywords(prompt_str)
+            self._norm_txt_vecs[i] = self._normalize(entry.get("text_embedding"))
+
             if not raw_vec:
                 continue
 
@@ -172,9 +213,9 @@ class RecommenderSystem:
         Compute cosine similarity between two vectors.
 
         Cosine similarity measures the angle between vectors:
-        - 1.0 = identical direction (very similar)
-        - 0.0 = perpendicular (not related)
-        - -1.0 = opposite direction (very different)
+- 1.0 = identical direction (very similar)
+- 0.0 = perpendicular (not related)
+- -1.0 = opposite direction (very different)
 
         Args:
             vec_a: First vector (list of floats)
@@ -188,7 +229,7 @@ class RecommenderSystem:
             where · is dot product and ||a|| is the magnitude (norm) of vector a
 
         Implementation tips:
-        - Handle edge cases: empty vectors, zero norms
+- Handle edge cases: empty vectors, zero norms
         """
         if not vec_a or not vec_b:
             return 0.0
@@ -218,7 +259,7 @@ class RecommenderSystem:
         self._topk = {}
         vecs = self._norm_img_vecs
         dot = self._dot_normalized
-        k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
+        k_store = max(K_STORED, PRECOMPUTED_TOPK)
 
         for i in range(n):
             v_i = vecs[i]
@@ -328,6 +369,25 @@ class RecommenderSystem:
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
 
+    def _semantic_sim(self, idx_a: int, idx_b: int) -> float:
+        """Similitud semàntica (text_embedding + image_embedding + overlap lèxic)."""
+        dot = self._dot_normalized
+        img_a = self._norm_img_vecs[idx_a]
+        img_b = self._norm_img_vecs[idx_b]
+        if img_a is None or img_b is None:
+            return 0.0
+
+        sim_img = dot(img_a, img_b)
+        txt_a = self._norm_txt_vecs[idx_a]
+        txt_b = self._norm_txt_vecs[idx_b]
+        sim_txt = dot(txt_a, txt_b) if (txt_a is not None and txt_b is not None) else sim_img
+
+        kw_a = self._keywords_cache[idx_a]
+        kw_b = self._keywords_cache[idx_b]
+        jaccard = (len(kw_a & kw_b) / len(kw_a | kw_b)) if (kw_a and kw_b) else 0.0
+
+        return 0.35 * sim_img + 0.50 * sim_txt + 0.15 * jaccard
+
     @staticmethod
     def _edge_cost(sim: float) -> float:
         """Cost d'una aresta del graf segons COST_MODE."""
@@ -339,7 +399,8 @@ class RecommenderSystem:
             return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
         if COST_MODE == "inverse":
             return 1.0 / max(sim, 1e-6)
-        return max(0.0, 1.0 - sim) + 1e-6
+        # Penalització base (+0.22) per generar camins concisos (3-5 passos)
+        return max(0.01, (1.0 - sim) + 0.22)
 
     def _build_similarity_graph(self) -> None:
         """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
@@ -348,10 +409,35 @@ class RecommenderSystem:
 
         n = len(self._keys)
         edges = [dict() for _ in range(n)]
+        vecs = self._norm_img_vecs
+        prompts = self._prompts_cache
 
-        # Cada node es connecta amb els seus K_GRAPH veïns més similars
+        # Cada node es connecta amb els seus K_GRAPH veïns més similars amb prompt vàlid
         for i in range(n):
-            for sim, j in self._neighbors[i][:K_GRAPH]:
+            v_i = vecs[i]
+            if v_i is None:
+                continue
+
+            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(v_i)), key=lambda d: abs(v_i[d]))
+            cand_counts = defaultdict(int)
+            for d in top_dims:
+                sign = 1 if v_i[d] >= 0.0 else -1
+                for c in self._dim_buckets.get((d, sign), ()):
+                    # Només enllacem cap a imatges que tenen prompt real
+                    if c != i and prompts[c]:
+                        cand_counts[c] += 1
+
+            candidates = heapq.nlargest(250, cand_counts.keys(), key=lambda c: cand_counts[c])
+            if len(candidates) < K_GRAPH:
+                candidates = [j for j in range(n) if j != i and prompts[j]]
+
+            nbrs = heapq.nlargest(
+                K_GRAPH,
+                ((self._semantic_sim(i, c), c) for c in candidates),
+                key=lambda x: x[0]
+            )
+
+            for sim, j in nbrs:
                 if sim <= 0.0:
                     continue
                 cost = self._edge_cost(sim)
@@ -389,14 +475,15 @@ class RecommenderSystem:
         return ""
 
     def _shortest_path(self, start_idx: int, goal_idx: int):
-        """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
+        """Cerca el camí més curt amb A* sobre el graf semàntic k-NN (llista d'índexs o None)."""
         dist = {start_idx: 0.0}
         prev = {}
-        pq = [(0.0, start_idx)]
+        pq = [(0.0, 0.0, start_idx)]
         graph = self._graph
+        target_kws = self._keywords_cache[start_idx] | self._keywords_cache[goal_idx]
 
         while pq:
-            d, u = heapq.heappop(pq)
+            _, d, u = heapq.heappop(pq)
 
             if u == goal_idx:
                 break
@@ -404,12 +491,29 @@ class RecommenderSystem:
             if d > dist.get(u, float("inf")):
                 continue
 
+            # Permetem saltar directament al destí si ja som a prop semànticament
+            if u != start_idx:
+                sim_direct = self._semantic_sim(u, goal_idx)
+                if sim_direct > 0.62:
+                    direct_d = d + self._edge_cost(sim_direct)
+                    if direct_d < dist.get(goal_idx, float("inf")):
+                        dist[goal_idx] = direct_d
+                        prev[goal_idx] = u
+                        heapq.heappush(pq, (direct_d, direct_d, goal_idx))
+
             for v, w in graph[u]:
-                nd = d + w
+                bonus = 0.0
+                if target_kws and v != goal_idx:
+                    overlap = len(self._keywords_cache[v] & target_kws)
+                    if overlap > 0:
+                        bonus = min(0.10, 0.03 * overlap)
+
+                nd = d + max(0.02, w - bonus)
                 if nd < dist.get(v, float("inf")):
                     dist[v] = nd
                     prev[v] = u
-                    heapq.heappush(pq, (nd, v))
+                    h = max(0.0, 1.0 - self._semantic_sim(v, goal_idx))
+                    heapq.heappush(pq, (nd + h, nd, v))
 
         if goal_idx not in dist:
             return None
@@ -446,7 +550,7 @@ class RecommenderSystem:
             return []
 
         if start_idx == goal_idx:
-            p = self._get_prompt_by_idx(start_idx)
+            p = self._prompts_cache[start_idx]
             return [p] if p else []
 
         # Cerca del camí més curt sobre el graf de veïns propers
@@ -456,7 +560,7 @@ class RecommenderSystem:
 
         prompts = []
         for idx in path_indices:
-            prompt = self._get_prompt_by_idx(idx)
+            prompt = self._prompts_cache[idx]
             if prompt and prompt != "None":
                 prompts.append(prompt)
 
