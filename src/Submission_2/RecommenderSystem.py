@@ -25,12 +25,12 @@ from collections import defaultdict
 from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 25            # Veïns per node al graf de transicions (Fase 3).
-COST_MODE = "hops"      # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
+K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
+COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
-K_STORED = 25           # Veïns ordenats que es guarden per node (>= 10).
+K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
 
 STOP_WORDS = {
@@ -359,14 +359,14 @@ class RecommenderSystem:
     def _edge_cost(sim: float) -> float:
         """Cost d'una aresta del graf segons COST_MODE."""
         if COST_MODE == "hops":
-            return 1.0 + max(0.0, 1.0 - sim) * 0.05
+            return 1.0
         if COST_MODE == "squared":
             return (1.0 - sim) ** 2 + 1e-4
         if COST_MODE == "angular":
             return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
         if COST_MODE == "inverse":
             return 1.0 / max(sim, 1e-6)
-        return max(0.0, 1.0 - sim) + 0.35
+        return max(0.0, 1.0 - sim) + 0.45
 
     def _build_similarity_graph(self) -> None:
         """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
@@ -433,11 +433,12 @@ class RecommenderSystem:
                 continue
 
             for v, w in graph[u]:
-                # Desempat suau evitant duplicar paraules dels extrems
+                # Penalitzem duplicar paraules dels extrems i prompts massa llargs
                 dup_penalty = 0.0
-                if v != goal_idx and endpoint_words:
-                    dup_count = len(self._words_cache[v] & endpoint_words)
-                    dup_penalty = dup_count * 0.02
+                if v != goal_idx:
+                    v_words = self._words_cache[v]
+                    dup_count = len(v_words & endpoint_words) if endpoint_words else 0
+                    dup_penalty = dup_count * 0.25 + len(v_words) * 0.015
 
                 nd = d + w + dup_penalty
                 if nd < dist.get(v, float("inf")):
