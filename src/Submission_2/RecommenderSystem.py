@@ -25,12 +25,12 @@ from collections import defaultdict
 from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
+K_GRAPH = 22            # Veïns per node al graf de transicions (Fase 3).
 COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
-K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
+K_STORED = 22           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
 
 STOP_WORDS = {
@@ -368,7 +368,7 @@ class RecommenderSystem:
             return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
         if COST_MODE == "inverse":
             return 1.0 / max(sim, 1e-6)
-        return max(0.0, 1.0 - sim) + 0.65
+        return max(0.0, 1.0 - sim) + 0.70
 
     def _build_similarity_graph(self) -> None:
         """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
@@ -443,7 +443,7 @@ class RecommenderSystem:
                     v_words = words_cache[v]
                     end_dups = len(v_words & endpoint_words) if endpoint_words else 0
                     accum_dups = len(v_words & seen_mid_words) if seen_mid_words else 0
-                    dup_penalty = end_dups * 0.50 + accum_dups * 0.25 + len(v_words) * 0.035
+                    dup_penalty = end_dups * 0.55 + accum_dups * 0.20 + len(v_words) * 0.03
                     next_seen = seen_mid_words | v_words
 
                 nd = d + w + dup_penalty
