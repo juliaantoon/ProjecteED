@@ -88,6 +88,7 @@ class RecommenderSystem:
         self._uuid_to_idx = {}
         self._idx_to_uuid = {}
         self._norm_img_vecs = []
+        self._norm_txt_vecs = []
         self._prompts_cache = []
         self._words_cache = []
         self._dim_buckets = defaultdict(list)
@@ -136,6 +137,17 @@ class RecommenderSystem:
             return self._key_to_idx.get(s[:-4])
         return None
 
+    @staticmethod
+    def _normalize_vec(raw_vec):
+        """Normalitza un vector a norma L2 = 1.0."""
+        if not raw_vec:
+            return None
+        norm = math.sqrt(sum(x * x for x in raw_vec))
+        if norm > 0.0:
+            inv_norm = 1.0 / norm
+            return tuple(x * inv_norm for x in raw_vec)
+        return tuple(0.0 for _ in raw_vec)
+
     def preprocess(self):
         """
         Preprocess and prepare data structures for efficient queries.
@@ -157,6 +169,7 @@ class RecommenderSystem:
             return
 
         self._norm_img_vecs = [None] * n
+        self._norm_txt_vecs = [None] * n
         self._prompts_cache = [""] * n
         self._words_cache = [set() for _ in range(n)]
         self._dim_buckets.clear()
@@ -166,17 +179,12 @@ class RecommenderSystem:
             self._prompts_cache[i] = prompt_str
             self._words_cache[i] = self._extract_words(prompt_str)
 
-            raw_vec = self.vectors[key].get("image_embedding")
-            if not raw_vec:
-                continue
+            entry = self.vectors[key]
+            norm_vec = self._normalize_vec(entry.get("image_embedding"))
+            self._norm_txt_vecs[i] = self._normalize_vec(entry.get("text_embedding"))
 
-            # Normalitzem cada vector a norma L2 = 1.0 per accelerar el producte escalar
-            norm = math.sqrt(sum(x * x for x in raw_vec))
-            if norm > 0.0:
-                inv_norm = 1.0 / norm
-                norm_vec = tuple(x * inv_norm for x in raw_vec)
-            else:
-                norm_vec = tuple(0.0 for _ in raw_vec)
+            if norm_vec is None:
+                continue
 
             self._norm_img_vecs[i] = norm_vec
 
@@ -378,12 +386,20 @@ class RecommenderSystem:
         n = len(self._keys)
         edges = [dict() for _ in range(n)]
         prompts = self._prompts_cache
+        txt_vecs = self._norm_txt_vecs
+        dot = self._dot_normalized
 
-        # Cada node es connecta amb els seus K_GRAPH veïns més similars amb prompt real
+        # Cada node es connecta amb els seus K_GRAPH veïns combinant similitud visual i textual
         for i in range(n):
+            t_i = txt_vecs[i]
             valid_nbrs = [(sim, j) for sim, j in self._neighbors[i] if sim > 0.0 and prompts[j]]
-            for sim, j in valid_nbrs[:K_GRAPH]:
-                cost = self._edge_cost(sim)
+            for sim_img, j in valid_nbrs[:K_GRAPH]:
+                t_j = txt_vecs[j]
+                if t_i is not None and t_j is not None:
+                    sim_eff = 0.65 * sim_img + 0.35 * dot(t_i, t_j)
+                else:
+                    sim_eff = sim_img
+                cost = self._edge_cost(sim_eff)
                 if j not in edges[i] or cost < edges[i][j]:
                     edges[i][j] = cost
                 if SYMMETRIC and (i not in edges[j] or cost < edges[j][i]):
