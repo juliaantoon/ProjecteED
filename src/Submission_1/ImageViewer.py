@@ -47,31 +47,27 @@ Notes:
 import cfg, os
 from PIL import Image
 
-
 class ImageViewer:
+<<<<<<< HEAD
     """Gestiona la visualització de les imatges i les seves metadades.""" ## no emmagatzema ni gesiona, nomes les mostra a l'usuari
 
+=======
+>>>>>>> parent of d478127 (110)
     def __init__(self, image_data=None):
-        """Inicialitza el visualitzador amb una referència a ImageData."""
-        self._image_data = image_data  # Instància d'ImageData amb la informació de les imatges.
+        self._image_data = image_data # guarda la instania de imagedata que conte la info tecnica de les imatges
 
-    def set_image_data(self, image_data: object) -> None:
-        """Assigna o actualitza la instància d'ImageData."""
+    def set_image_data(self, image_data: object) -> None:   # ens permet actualitzar l'objecte ImageData si cal
         self._image_data = image_data
 
-    def print_image(self, uuid: str) -> None:
-        """Mostra per pantalla les metadades de la imatge identificada per l'UUID."""
-        # Comprova que el visualitzador tingui una instància d'ImageData configurada.
-        if self._image_data is None:
+    def print_image(self, uuid: str) -> None: # Imprimeix per pantalla totes les metadades de la imatge identificada per l'UUID
+        if self._image_data is None: # mira si esta configurat sino surt error
             print("Error: No s'ha configurat cap instància d'ImageData a ImageViewer.")
             return
-
+        
         file_path = self._image_data.get_filename(uuid)
         prompt_val = self._image_data.get_prompt(uuid)
-
-        # Limita la longitud del prompt per facilitar-ne la visualització.
         if prompt_val and prompt_val != "None" and len(prompt_val) > 50:
-            prompt_val = prompt_val[:50] + "..."
+            prompt_val = prompt_val[:50] + "..."  # Truncar el prompt si és molt llarg
 
         dims = self._image_data.get_dimensions(uuid)
         if dims and isinstance(dims, (tuple, list)) and len(dims) >= 2:
@@ -79,7 +75,6 @@ class ImageViewer:
         else:
             dims_txt = "0 x 0"
 
-        # Organitza les metadades en un diccionari per mostrar-les ordenadament.
         metadata = {
             "Dimensions": dims_txt,
             "Prompt": prompt_val if prompt_val is not None else "None",
@@ -94,30 +89,25 @@ class ImageViewer:
             "Path": file_path if file_path is not None else "None"
         }
 
-        # Mostra les metadades de manera llegible.
+        # Imprimim les metadades de manera llegible
         print("Metadades de la imatge:")
         for key, value in metadata.items():
             print(f"{key}: {value}")
 
-    def show_file(self, file: str) -> None:
-        """Obre i mostra un fitxer d'imatge mitjançant Pillow."""
-        if not file or file == "None":
+    def show_file(self, file: str) -> None: # Mostra la imatge especificada utilitzant PIL 
+        if not file or file == "None": # si no hi ha ruta de fitxer, surt de la funció
             return
-
         if not os.path.isfile(file):
             file = os.path.join(cfg.ROOT_DIR, file)
-
         try:
-            # Obre la imatge amb Pillow i inicia el visor del sistema operatiu.
-            with Image.open(file) as img:
-                img.show()
+            with Image.open(file) as img:  # Obrim la imatge amb Pillow
+                img.show()  # Obre el visor d'imatges del sistema operatiu
         except Exception as e:
-            print(f"Error en mostrar el fitxer '{file}': {e}")
+            print(f"Error en mostrar el fitxer '{file}': {e}")  # Gestió d'errors si la imatge no existeix 
 
     def show_image(self, uuid: str, mode: int = None) -> None:
-        """Mostra una imatge segons el mode de visualització seleccionat."""
         if mode is None:
-            mode = cfg.DISPLAY_MODE  # Obté el mode de visualització per defecte.
+            mode = cfg.DISPLAY_MODE  # obte el mode per defecte
 
         if self._image_data is None:
             print("Error: No s'ha configurat cap instància d'ImageData a ImageViewer.")
@@ -125,25 +115,20 @@ class ImageViewer:
 
         file_path = self._image_data.get_filename(uuid)
 
-        # Mode 0: mostra únicament les metadades.
-        if mode == 0:
+        if mode == 0: # només metadades
             self.print_image(uuid)
 
-        # Mode 1: mostra les metadades i obre la imatge.
-        elif mode == 1:
+        elif mode == 1: # metadades + imatge
             self.print_image(uuid)
-            if file_path and file_path != "None":
+            if file_path and file_path != "None":  # comprovem que el fitxer sigui valid
                 self.show_file(file_path)
 
-        # Mode 2: mostra únicament la imatge.
-        elif mode == 2:
-            if file_path and file_path != "None":
+        elif mode == 2: # ºnomés imatge
+            if file_path and file_path != "None":  # comprovem que el fitxer sigui valid
                 self.show_file(file_path)
-
         else:
             print(f"Mode desconegut: {mode}. Utilitzeu 0, 1 o 2.")
 
     def __str__(self) -> str:
-        """Retorna l'estat actual de connexió del visualitzador."""
         estat = "connectat" if self._image_data is not None else "desconnectat"
         return f"ImageViewer(estat='{estat}')"
