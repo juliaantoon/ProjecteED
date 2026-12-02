@@ -368,7 +368,7 @@ class RecommenderSystem:
             return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
         if COST_MODE == "inverse":
             return 1.0 / max(sim, 1e-6)
-        return max(0.0, 1.0 - sim) + 0.45
+        return max(0.0, 1.0 - sim) + 0.65
 
     def _build_similarity_graph(self) -> None:
         """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
@@ -421,13 +421,13 @@ class RecommenderSystem:
         """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
         dist = {start_idx: 0.0}
         prev = {}
-        pq = [(0.0, start_idx)]
-        graph = self._graph
-        endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
         words_cache = self._words_cache
+        endpoint_words = words_cache[start_idx] | words_cache[goal_idx]
+        pq = [(0.0, start_idx, frozenset())]
+        graph = self._graph
 
         while pq:
-            d, u = heapq.heappop(pq)
+            d, u, seen_mid_words = heapq.heappop(pq)
 
             if u == goal_idx:
                 break
@@ -435,21 +435,22 @@ class RecommenderSystem:
             if d > dist.get(u, float("inf")):
                 continue
 
-            u_words = words_cache[u]
             for v, w in graph[u]:
-                # Penalitzem duplicar paraules dels extrems, repetir amb u i prompts llargs
+                # Penalitzem duplicar paraules dels extrems, de passos anteriors i prompts llargs
                 dup_penalty = 0.0
+                next_seen = seen_mid_words
                 if v != goal_idx:
                     v_words = words_cache[v]
                     end_dups = len(v_words & endpoint_words) if endpoint_words else 0
-                    step_dups = len(v_words & u_words) if (u != start_idx and u_words) else 0
-                    dup_penalty = end_dups * 0.30 + step_dups * 0.12 + len(v_words) * 0.02
+                    accum_dups = len(v_words & seen_mid_words) if seen_mid_words else 0
+                    dup_penalty = end_dups * 0.50 + accum_dups * 0.25 + len(v_words) * 0.035
+                    next_seen = seen_mid_words | v_words
 
                 nd = d + w + dup_penalty
                 if nd < dist.get(v, float("inf")):
                     dist[v] = nd
                     prev[v] = u
-                    heapq.heappush(pq, (nd, v))
+                    heapq.heappush(pq, (nd, v, next_seen))
 
         if goal_idx not in dist:
             return None
