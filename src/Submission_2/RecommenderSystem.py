@@ -368,7 +368,7 @@ class RecommenderSystem:
             return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
         if COST_MODE == "inverse":
             return 1.0 / max(sim, 1e-6)
-        return max(0.0, 1.0 - sim) + 1.45
+        return max(0.0, 1.0 - sim) + 0.65
 
     def _build_similarity_graph(self) -> None:
         """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
@@ -443,7 +443,7 @@ class RecommenderSystem:
                     v_words = words_cache[v]
                     end_dups = len(v_words & endpoint_words) if endpoint_words else 0
                     step_dups = len(v_words & u_words) if (u != start_idx and u_words) else 0
-                    dup_penalty = end_dups * 0.85 + step_dups * 0.35 + len(v_words) * 0.05
+                    dup_penalty = end_dups * 0.45 + step_dups * 0.15 + len(v_words) * 0.03
 
                 nd = d + w + dup_penalty
                 if nd < dist.get(v, float("inf")):
