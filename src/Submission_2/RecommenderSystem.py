@@ -368,7 +368,7 @@ class RecommenderSystem:
             return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
         if COST_MODE == "inverse":
             return 1.0 / max(sim, 1e-6)
-        return max(0.0, 1.0 - sim) + 0.50
+        return max(0.0, 1.0 - sim) + 0.65
 
     def _build_similarity_graph(self) -> None:
         """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
@@ -435,12 +435,12 @@ class RecommenderSystem:
                 continue
 
             for v, w in graph[u]:
-                # Penalització suau per duplicar paraules dels extrems i per prompts llargs
+                # Penalitzem duplicar paraules dels extrems i prompts massa llargs
                 dup_penalty = 0.0
                 if v != goal_idx:
                     v_words = self._words_cache[v]
                     dup_count = len(v_words & endpoint_words) if endpoint_words else 0
-                    dup_penalty = dup_count * 0.35 + len(v_words) * 0.015
+                    dup_penalty = dup_count * 0.40 + len(v_words) * 0.025
 
                 nd = d + w + dup_penalty
                 if nd < dist.get(v, float("inf")):
