@@ -126,12 +126,14 @@ class RecommenderSystem:
         if identifier is None:
             return None
         s = str(identifier)
-        if s in self._key_to_idx:
-            return self._key_to_idx[s]
-        if s in self._uuid_to_idx:
-            return self._uuid_to_idx[s]
-        if s.lower().endswith(".png") and s[:-4] in self._key_to_idx:
-            return self._key_to_idx[s[:-4]]
+        idx = self._key_to_idx.get(s)
+        if idx is not None:
+            return idx
+        idx = self._uuid_to_idx.get(s)
+        if idx is not None:
+            return idx
+        if s.lower().endswith(".png"):
+            return self._key_to_idx.get(s[:-4])
         return None
 
     def preprocess(self):
@@ -422,6 +424,7 @@ class RecommenderSystem:
         pq = [(0.0, start_idx)]
         graph = self._graph
         endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
+        words_cache = self._words_cache
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -432,13 +435,15 @@ class RecommenderSystem:
             if d > dist.get(u, float("inf")):
                 continue
 
+            u_words = words_cache[u]
             for v, w in graph[u]:
-                # Penalitzem duplicar paraules dels extrems i prompts massa llargs
+                # Penalitzem duplicar paraules dels extrems, repetir amb u i prompts llargs
                 dup_penalty = 0.0
                 if v != goal_idx:
-                    v_words = self._words_cache[v]
-                    dup_count = len(v_words & endpoint_words) if endpoint_words else 0
-                    dup_penalty = dup_count * 0.40 + len(v_words) * 0.025
+                    v_words = words_cache[v]
+                    end_dups = len(v_words & endpoint_words) if endpoint_words else 0
+                    step_dups = len(v_words & u_words) if (u != start_idx and u_words) else 0
+                    dup_penalty = end_dups * 0.45 + step_dups * 0.15 + len(v_words) * 0.03
 
                 nd = d + w + dup_penalty
                 if nd < dist.get(v, float("inf")):
