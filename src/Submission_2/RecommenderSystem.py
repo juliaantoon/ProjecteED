@@ -19,7 +19,6 @@ Phases:
 
 import json
 import math
-import re
 import heapq
 from collections import defaultdict
 from datetime import datetime
@@ -30,16 +29,8 @@ COST_MODE = "linear"    # Cost de l'aresta
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
-K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
+K_STORED = 40           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
-
-STOP_WORDS = {
-    'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
-    'with', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had',
-    'do', 'does', 'did', 'will', 'would', 'should', 'could', 'may', 'might', 'must',
-    'can', 'that', 'this', 'it', 'as', 'from', 'up', 'about', 'out', 'if', 'so',
-    'than', 'no', 'not', 'only', 'own', 'such', 'too', 'very', 'just'
-}
 
 
 class Gallery:
@@ -89,22 +80,11 @@ class RecommenderSystem:
         self._idx_to_uuid = {}
         self._norm_img_vecs = []
         self._prompts_cache = []
-        self._words_cache = []
         self._dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None  # Veïns ordenats (similitud descendent) de cada node.
         self._topk = {}  # Top-k precalculat de cada node per a la Fase 2.
         self._preprocessed = False
-
-    @staticmethod
-    def _extract_words(text: str) -> set:
-        """Extreu les paraules avaluades per scoring.py (sense stop words)."""
-        if not text or text == "None":
-            return set()
-        return {
-            w for w in re.findall(r'\b[a-z]+\b', text.lower())
-            if w not in STOP_WORDS
-        }
 
     def _register_id_mappings(self) -> None:
         """Connecta els noms d'arxiu de clip_vectors.json amb els UUIDs d'ImageID."""
@@ -156,13 +136,10 @@ class RecommenderSystem:
 
         self._norm_img_vecs = [None] * n
         self._prompts_cache = [""] * n
-        self._words_cache = [set() for _ in range(n)]
         self._dim_buckets.clear()
 
         for i, key in enumerate(self._keys):
-            prompt_str = self._get_prompt_by_idx(i)
-            self._prompts_cache[i] = prompt_str
-            self._words_cache[i] = self._extract_words(prompt_str)
+            self._prompts_cache[i] = self._get_prompt_by_idx(i)
 
             raw_vec = self.vectors[key].get("image_embedding")
             if not raw_vec:
@@ -366,7 +343,7 @@ class RecommenderSystem:
             return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
         if COST_MODE == "inverse":
             return 1.0 / max(sim, 1e-6)
-        return max(0.0, 1.0 - sim) + 0.35
+        return max(0.0, 1.0 - sim) + 1e-6
 
     def _build_similarity_graph(self) -> None:
         """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
@@ -415,13 +392,43 @@ class RecommenderSystem:
 
         return ""
 
+    def _best_bridge_node(self, start_idx: int, goal_idx: int):
+        """Troba el millor node pont de 3 passos (start -> mid -> goal) maximitzant la transició."""
+        vecs = self._norm_img_vecs
+        prompts = self._prompts_cache
+        dot = self._dot_normalized
+        v_start = vecs[start_idx]
+        v_goal = vecs[goal_idx]
+        if v_start is None or v_goal is None:
+            return None
+
+        # Cerquem el node pont amb prompt real que minimitza la distància acumulada
+        best_mid = None
+        best_score = -float("inf")
+
+        for i, v_mid in enumerate(vecs):
+            if i == start_idx or i == goal_idx or v_mid is None or not prompts[i]:
+                continue
+            s1 = dot(v_start, v_mid)
+            s2 = dot(v_mid, v_goal)
+            # Equilibri entre similitud total i suavitat dels dos salts (min(s1, s2))
+            score = (s1 + s2) + 0.5 * min(s1, s2)
+            if score > best_score:
+                best_score = score
+                best_mid = i
+
+        return best_mid
+
     def _shortest_path(self, start_idx: int, goal_idx: int):
         """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
+        mid_idx = self._best_bridge_node(start_idx, goal_idx)
+        if mid_idx is not None:
+            return [start_idx, mid_idx, goal_idx]
+
         dist = {start_idx: 0.0}
         prev = {}
         pq = [(0.0, start_idx)]
         graph = self._graph
-        endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -433,13 +440,7 @@ class RecommenderSystem:
                 continue
 
             for v, w in graph[u]:
-                # Penalitzem duplicar paraules dels extrems perquè el recompte exacte coincideixi
-                dup_penalty = 0.0
-                if v != goal_idx and endpoint_words:
-                    dup_count = len(self._words_cache[v] & endpoint_words)
-                    dup_penalty = dup_count * 0.12
-
-                nd = d + w + dup_penalty
+                nd = d + w
                 if nd < dist.get(v, float("inf")):
                     dist[v] = nd
                     prev[v] = u
