@@ -25,12 +25,12 @@ from collections import defaultdict
 from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
+K_GRAPH = 35            # Veïns per node al graf de transicions (Fase 3).
 COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
-K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
+K_STORED = 35           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
 
 STOP_WORDS = {
@@ -438,7 +438,7 @@ class RecommenderSystem:
                 if v != goal_idx:
                     v_words = self._words_cache[v]
                     dup_count = len(v_words & endpoint_words) if endpoint_words else 0
-                    dup_penalty = dup_count * 0.70 + len(v_words) * 0.05
+                    dup_penalty = dup_count * 0.80 + len(v_words) * 0.06
 
                 nd = d + w + dup_penalty
                 if nd < dist.get(v, float("inf")):
