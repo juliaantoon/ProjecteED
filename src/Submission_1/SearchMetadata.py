@@ -1,4 +1,3 @@
-
 # -*- coding: utf-8 -*-
 """
 SearchMetadata.py : ** REQUIRED ** El vostre codi de la classe SearchMetadata.
@@ -63,6 +62,36 @@ class SearchMetadata:
     def __init__(self, image_data=None):
         """Inicialitza el cercador amb una referència a ImageData."""
         self._image_data = image_data  # Instància de ImageData per accedir a les metadades.
+        self._field_cache = {}
+        self._cached_count = -1
+        self._dims_cache = None
+
+    def _sync_cache(self, images_dict: dict) -> None:
+        """Manté la memòria cau sincronitzada amb el nombre d'imatges d'ImageData."""
+        n = len(images_dict)
+        if n != self._cached_count:
+            self._field_cache.clear()
+            self._dims_cache = None
+            self._cached_count = n
+
+    def _get_cached_field(self, nom_getter: str, images_dict: dict):
+        """Prepara i retorna la llista de parells (uuid, valor_str) d'un camp."""
+        entries = self._field_cache.get(nom_getter)
+        if entries is not None:
+            return entries
+
+        getter = getattr(self._image_data, nom_getter, None)
+        if getter is None:
+            return None
+
+        entries = []
+        for uuid in images_dict:
+            valor = getter(uuid)
+            if valor is not None and valor != "None":
+                entries.append((uuid, str(valor)))
+
+        self._field_cache[nom_getter] = entries
+        return entries
 
     def _cercar(self, nom_getter: str, sub) -> list:
         """Busca una subcadena en un camp de metadades i retorna els UUID coincidents."""
@@ -72,18 +101,20 @@ class SearchMetadata:
         if self._image_data is None or sub is None:
             return llista_uuids
 
-        sub_str = str(sub)
-        getter = getattr(self._image_data, nom_getter, None)
+        images_dict = getattr(self._image_data, "_images", None)
+        if not images_dict:
+            return llista_uuids
 
-        if getter is None:
+        self._sync_cache(images_dict)
+        sub_str = str(sub)
+        entries = self._get_cached_field(nom_getter, images_dict)
+        if entries is None:
             return llista_uuids
 
         # Recorre les imatges registrades i consulta el valor del camp indicat.
-        for uuid in getattr(self._image_data, "_images", {}):
-            valor = getter(uuid)
-            if valor is not None and valor != "None":
-                if str(valor).find(sub_str) != -1:
-                    llista_uuids.append(uuid)
+        for uuid, valor_str in entries:
+            if valor_str.find(sub_str) != -1:
+                llista_uuids.append(uuid)
 
         return llista_uuids
 
@@ -133,10 +164,23 @@ class SearchMetadata:
         except (TypeError, ValueError):
             return llista_uuids
 
+        images_dict = getattr(self._image_data, "_images", None)
+        if not images_dict:
+            return llista_uuids
+
+        self._sync_cache(images_dict)
+        if self._dims_cache is None:
+            dims_entries = []
+            for uuid in images_dict:
+                dims = self._image_data.get_dimensions(uuid)
+                if dims is not None:
+                    dims_entries.append((uuid, tuple(dims)))
+            self._dims_cache = dims_entries
+
+        target = (w_val, h_val)
         # Compara les dimensions de cada imatge amb les dimensions indicades.
-        for uuid in getattr(self._image_data, "_images", {}):
-            dims = self._image_data.get_dimensions(uuid)
-            if dims is not None and tuple(dims) == (w_val, h_val):
+        for uuid, dims_tuple in self._dims_cache:
+            if dims_tuple == target:
                 llista_uuids.append(uuid)
 
         return llista_uuids
