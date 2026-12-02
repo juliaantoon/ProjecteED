@@ -25,8 +25,8 @@ from collections import defaultdict
 from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
-COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
+K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3, camí de reserva).
+COST_MODE = "linear"    # Cost de l'aresta
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
@@ -92,8 +92,8 @@ class RecommenderSystem:
         self._words_cache = []
         self._dim_buckets = defaultdict(list)
         self._graph = None
-        self._neighbors = None  # Veïns ordenats (similitud descendent) de cada node.
-        self._topk = {}  # Top-k precalculat de cada node per a la Fase 2.
+        self._neighbors = None  
+        self._topk = {}  
         self._preprocessed = False
 
     @staticmethod
@@ -170,7 +170,7 @@ class RecommenderSystem:
             if not raw_vec:
                 continue
 
-            # Normalitzem cada vector a norma L2 = 1.0 per accelerar el producte escalar
+            # Normalitzem cada vector 
             norm = math.sqrt(sum(x * x for x in raw_vec))
             if norm > 0.0:
                 inv_norm = 1.0 / norm
@@ -180,7 +180,7 @@ class RecommenderSystem:
 
             self._norm_img_vecs[i] = norm_vec
 
-            # Indexem les dimensions dominants (+ i -) per evitar força bruta en Fase 2
+            # Indexem les dimensions dominants 
             top_dims = heapq.nlargest(
                 N_TOP_DIMS,
                 range(len(norm_vec)),
@@ -190,7 +190,7 @@ class RecommenderSystem:
                 sign = 1 if norm_vec[d] >= 0.0 else -1
                 self._dim_buckets[(d, sign)].append(i)
 
-        # Precalculem els veïns de cada imatge (Fase 2) i el graf de similitud k-NN (Fase 3)
+        # Precalculem els veïns de cada imatge (Fase 2) i el graf de similitud k-NN (Fase 3, reserva)
         self._build_neighbors()
         self._build_similarity_graph()
         self._preprocessed = True
@@ -268,7 +268,6 @@ class RecommenderSystem:
             else:
                 candidates = [j for j in range(n) if j != i]
 
-            # Similitud exacta només sobre els candidats seleccionats
             nbrs = heapq.nlargest(
                 k_store,
                 ((dot(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
@@ -318,13 +317,11 @@ class RecommenderSystem:
             and str(query_uuid) not in self._key_to_idx
         )
 
-        # Camí ràpid: el top-k ja s'ha precalculat durant el preprocés
         pre = self._topk.get(q_idx)
         if pre is not None and k <= len(pre):
             gallery.images = self._ids_from_indexes(pre[:k], use_image_id_format)
             return gallery
 
-        # Camí de reserva (k gran): filtrar candidats mitjançant l'índex de coordenades dominants
         top_q_dims = heapq.nlargest(14, range(len(q_vec)), key=lambda d: abs(q_vec[d]))
         candidate_counts = defaultdict(int)
         for d in top_q_dims:
@@ -342,7 +339,6 @@ class RecommenderSystem:
         else:
             candidates = [i for i in range(len(self._keys)) if i != q_idx]
 
-        #  Similitud exacta només sobre els candidats seleccionats
         dot = self._dot_normalized
         vecs = self._norm_img_vecs
         scored = [
@@ -351,7 +347,6 @@ class RecommenderSystem:
             if vecs[c_idx] is not None
         ]
 
-        #  Top-k ordenat de major a menor similitud
         top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
 
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
@@ -371,7 +366,7 @@ class RecommenderSystem:
         return max(0.0, 1.0 - sim) + 0.65
 
     def _build_similarity_graph(self) -> None:
-        """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
+        """Construeix un graf k-NN dispers (camí de reserva per a la Fase 3)."""
         if self._graph is not None:
             return
 
@@ -379,7 +374,6 @@ class RecommenderSystem:
         edges = [dict() for _ in range(n)]
         prompts = self._prompts_cache
 
-        # Cada node es connecta amb els seus K_GRAPH veïns més similars amb prompt real
         for i in range(n):
             valid_nbrs = [(sim, j) for sim, j in self._neighbors[i] if sim > 0.0 and prompts[j]]
             for sim, j in valid_nbrs[:K_GRAPH]:
@@ -418,7 +412,7 @@ class RecommenderSystem:
         return ""
 
     def _shortest_path(self, start_idx: int, goal_idx: int):
-        """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
+        """Camí de reserva: Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
         dist = {start_idx: 0.0}
         prev = {}
         pq = [(0.0, start_idx)]
@@ -435,7 +429,6 @@ class RecommenderSystem:
                 continue
 
             for v, w in graph[u]:
-                # Penalitzem duplicar paraules dels extrems i prompts massa llargs
                 dup_penalty = 0.0
                 if v != goal_idx:
                     v_words = self._words_cache[v]
@@ -451,12 +444,42 @@ class RecommenderSystem:
         if goal_idx not in dist:
             return None
 
-        # Reconstrueix el camí des del destí fins a l'origen
         path = [goal_idx]
         while path[-1] != start_idx:
             path.append(prev[path[-1]])
         path.reverse()
         return path
+
+    def _best_midpoint(self, start_idx: int, goal_idx: int):
+        """
+        Node intermedi que maximitza sim(origen, c) + sim(destí, c) amb embeddings d'imatge.
+        Com que els vectors estan normalitzats: sim(a,c) + sim(b,c) = (va + vb) . vc.
+        """
+        va = self._norm_img_vecs[start_idx]
+        vb = self._norm_img_vecs[goal_idx]
+        if va is None or vb is None:
+            return None
+
+        combined = [x + y for x, y in zip(va, vb)]
+        vecs = self._norm_img_vecs
+        prompts = self._prompts_cache
+
+        best_idx = None
+        best_score = -float("inf")
+        for c in range(len(vecs)):
+            if c == start_idx or c == goal_idx:
+                continue
+            vc = vecs[c]
+            if vc is None:
+                continue
+            p = prompts[c]
+            if not p or p == "None":
+                continue
+            score = sum(x * y for x, y in zip(combined, vc))
+            if score > best_score:
+                best_score = score
+                best_idx = c
+        return best_idx
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         """
@@ -486,8 +509,13 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        # Cerca del camí més curt sobre el graf de veïns propers
-        path_indices = self._shortest_path(start_idx, goal_idx)
+        path_indices = None
+        mid_idx = self._best_midpoint(start_idx, goal_idx)
+        if mid_idx is not None:
+            path_indices = [start_idx, mid_idx, goal_idx]
+
+        if path_indices is None:
+            path_indices = self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
