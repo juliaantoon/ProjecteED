@@ -25,13 +25,14 @@ from collections import defaultdict
 from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
+K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3, camí de reserva).
 COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
 K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
+DEPTH = 2               # Fase 3: profunditat del punt mig recursiu (1 -> 3 nodes, 2 -> 5, 3 -> 9).
 
 STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
@@ -190,7 +191,7 @@ class RecommenderSystem:
                 sign = 1 if norm_vec[d] >= 0.0 else -1
                 self._dim_buckets[(d, sign)].append(i)
 
-        # Precalculem els veïns de cada imatge (Fase 2) i el graf de similitud k-NN (Fase 3)
+        # Precalculem els veïns de cada imatge (Fase 2) i el graf de similitud k-NN (Fase 3, reserva)
         self._build_neighbors()
         self._build_similarity_graph()
         self._preprocessed = True
@@ -371,7 +372,7 @@ class RecommenderSystem:
         return max(0.0, 1.0 - sim) + 0.65
 
     def _build_similarity_graph(self) -> None:
-        """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
+        """Construeix un graf k-NN dispers (camí de reserva per a la Fase 3)."""
         if self._graph is not None:
             return
 
@@ -418,7 +419,7 @@ class RecommenderSystem:
         return ""
 
     def _shortest_path(self, start_idx: int, goal_idx: int):
-        """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
+        """Camí de reserva: Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
         dist = {start_idx: 0.0}
         prev = {}
         pq = [(0.0, start_idx)]
@@ -458,6 +459,50 @@ class RecommenderSystem:
         path.reverse()
         return path
 
+    def _best_midpoint(self, a_idx: int, b_idx: int, used):
+        """
+        Node que maximitza sim(a, c) + sim(b, c) amb embeddings d'imatge.
+        Amb vectors normalitzats: sim(a,c) + sim(b,c) = (va + vb) . vc.
+        Exclou els nodes de 'used' i els que no tenen prompt.
+        """
+        va = self._norm_img_vecs[a_idx]
+        vb = self._norm_img_vecs[b_idx]
+        if va is None or vb is None:
+            return None
+
+        combined = [x + y for x, y in zip(va, vb)]
+        vecs = self._norm_img_vecs
+        prompts = self._prompts_cache
+
+        best_idx = None
+        best_score = -float("inf")
+        for c in range(len(vecs)):
+            if c in used:
+                continue
+            vc = vecs[c]
+            if vc is None:
+                continue
+            p = prompts[c]
+            if not p or p == "None":
+                continue
+            score = sum(x * y for x, y in zip(combined, vc))
+            if score > best_score:
+                best_score = score
+                best_idx = c
+        return best_idx
+
+    def _midpoint_chain(self, a_idx: int, b_idx: int, depth: int, used):
+        """Retorna la llista ordenada de nodes intermedis entre a i b (sense extrems)."""
+        if depth <= 0:
+            return []
+        m = self._best_midpoint(a_idx, b_idx, used)
+        if m is None:
+            return []
+        used.add(m)
+        left = self._midpoint_chain(a_idx, m, depth - 1, used)
+        right = self._midpoint_chain(m, b_idx, depth - 1, used)
+        return left + [m] + right
+
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         """
         Find a transition path of prompts connecting two images.
@@ -486,8 +531,19 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        # Cerca del camí més curt sobre el graf de veïns propers
-        path_indices = self._shortest_path(start_idx, goal_idx)
+        # Camí principal: punt mig recursiu entre origen i destí
+        path_indices = None
+        try:
+            used = {start_idx, goal_idx}
+            inner = self._midpoint_chain(start_idx, goal_idx, DEPTH, used)
+            if inner:
+                path_indices = [start_idx] + inner + [goal_idx]
+        except Exception:
+            path_indices = None
+
+        # Reserva: camí més curt pel graf k-NN
+        if path_indices is None:
+            path_indices = self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
