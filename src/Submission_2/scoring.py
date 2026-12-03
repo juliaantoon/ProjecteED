@@ -1,4 +1,3 @@
-
 # -*- coding: utf-8 -*-
 """
 scoring.py : turns the raw results recorded by runner.py into points.
