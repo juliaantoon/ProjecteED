@@ -21,17 +21,31 @@ import json
 import math
 import re
 import heapq
+import time
 from collections import defaultdict
 from datetime import datetime
+from operator import mul
 
-# Paràmetres ajustables (Fase 2 i Fase 3)
-K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
-COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
+try:
+    from math import sumprod as _dotp  # Python >= 3.12 (molt ràpid)
+except ImportError:
+    def _dotp(a, b):
+        return sum(map(mul, a, b))
+
+# Fase 2 i Fase 3
+K_GRAPH = 18            # Veïns per node al graf k-NN (Fase 3, camí de reserva).
+COST_MODE = "linear"    # Cost de l'aresta del graf k-NN de reserva.
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
 K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
+
+#fase2
+SIM_THRESHOLD = 0.70    # Les mostres permeten qualsevol valor entre 0.636 i 0.704.
+THR_COST = "linear"     # "linear": cost 1-sim | "hops": prioritza menys salts.
+MAX_EXPANSIONS = 3000   # Màxim de nodes expandits per consulta abans de la reserva.
+QUERY_TIME_LIMIT = 50.0 # Segons màxims per consulta abans de la reserva.
 
 STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
@@ -90,6 +104,7 @@ class RecommenderSystem:
         self._norm_img_vecs = []
         self._prompts_cache = []
         self._words_cache = []
+        self._valid_nodes = None
         self._dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None  # Veïns ordenats (similitud descendent) de cada node.
@@ -190,7 +205,15 @@ class RecommenderSystem:
                 sign = 1 if norm_vec[d] >= 0.0 else -1
                 self._dim_buckets[(d, sign)].append(i)
 
-        # Precalculem els veïns de cada imatge (Fase 2) i el graf de similitud k-NN (Fase 3)
+        # Nodes vàlids per a la Fase 3 (amb vector i prompt real)
+        self._valid_nodes = [
+            i for i in range(n)
+            if self._norm_img_vecs[i] is not None
+            and self._prompts_cache[i]
+            and self._prompts_cache[i] != "None"
+        ]
+
+        # Precalculem els veïns de cada imatge (Fase 2) i el graf k-NN (Fase 3, reserva)
         self._build_neighbors()
         self._build_similarity_graph()
         self._preprocessed = True
@@ -359,7 +382,7 @@ class RecommenderSystem:
 
     @staticmethod
     def _edge_cost(sim: float) -> float:
-        """Cost d'una aresta del graf segons COST_MODE."""
+        """Cost d'una aresta del graf k-NN de reserva segons COST_MODE."""
         if COST_MODE == "hops":
             return 1.0
         if COST_MODE == "squared":
@@ -371,7 +394,7 @@ class RecommenderSystem:
         return max(0.0, 1.0 - sim) + 0.65
 
     def _build_similarity_graph(self) -> None:
-        """Construeix un graf k-NN dispers per a la cerca de camins de transició."""
+        """Construeix un graf k-NN dispers (camí de reserva per a la Fase 3)."""
         if self._graph is not None:
             return
 
@@ -418,7 +441,7 @@ class RecommenderSystem:
         return ""
 
     def _shortest_path(self, start_idx: int, goal_idx: int):
-        """Cerca el camí més curt amb Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
+        """Camí de reserva: Dijkstra sobre el graf k-NN (llista d'índexs o None)."""
         dist = {start_idx: 0.0}
         prev = {}
         pq = [(0.0, start_idx)]
@@ -458,6 +481,61 @@ class RecommenderSystem:
         path.reverse()
         return path
 
+    def _threshold_path(self, start_idx: int, goal_idx: int):
+        """
+        Dijkstra perezós sobre el graf implícit: hi ha aresta entre dues imatges
+        si sim >= SIM_THRESHOLD. Retorna llista d'índexs o None (si excedeix límits).
+        """
+        vecs = self._norm_img_vecs
+        valid = self._valid_nodes
+        if valid is None or vecs[start_idx] is None or vecs[goal_idx] is None:
+            return None
+
+        thr = SIM_THRESHOLD
+        hops = (THR_COST == "hops")
+        inf = float("inf")
+        t0 = time.perf_counter()
+
+        dist = {start_idx: 0.0}
+        prev = {}
+        done = set()
+        pq = [(0.0, start_idx)]
+        expansions = 0
+
+        while pq:
+            d, u = heapq.heappop(pq)
+            if u in done:
+                continue
+            done.add(u)
+            if u == goal_idx:
+                break
+
+            expansions += 1
+            if expansions > MAX_EXPANSIONS or (time.perf_counter() - t0) > QUERY_TIME_LIMIT:
+                return None
+
+            vu = vecs[u]
+            for c in valid:
+                if c == u or c in done:
+                    continue
+                sim = _dotp(vu, vecs[c])
+                if sim >= thr:
+                    w = (1.0 + 0.001 * (1.0 - sim)) if hops else (1.0 - sim)
+                    nd = d + w
+                    if nd < dist.get(c, inf):
+                        dist[c] = nd
+                        prev[c] = u
+                        heapq.heappush(pq, (nd, c))
+
+        if goal_idx not in done:
+            return None
+
+        path = [goal_idx]
+        while path[-1] != start_idx:
+            path.append(prev[path[-1]])
+        path.reverse()
+        return path
+
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         """
         Find a transition path of prompts connecting two images.
@@ -486,8 +564,16 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        # Cerca del camí més curt sobre el graf de veïns propers
-        path_indices = self._shortest_path(start_idx, goal_idx)
+        # Camí principal: Dijkstra sobre el graf per llindar de similitud
+        path_indices = None
+        try:
+            path_indices = self._threshold_path(start_idx, goal_idx)
+        except Exception:
+            path_indices = None
+
+        # Reserva: camí més curt pel graf k-NN
+        if path_indices is None:
+            path_indices = self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
