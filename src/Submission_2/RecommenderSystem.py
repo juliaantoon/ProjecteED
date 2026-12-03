@@ -1,3 +1,4 @@
+
 # -*- coding: utf-8 -*-
 """
 RecommenderSystem.py - Student Template for Image Recommendation System
@@ -26,8 +27,8 @@ from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
 K_GRAPH = 30            # Veïns per node al graf de transicions (Fase 3).
-COST_MODE = "hops"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
-SYMMETRIC = False        # Si és True, afegeix també l'aresta inversa al graf.
+COST_MODE = "hops"      # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
+SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
 K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
@@ -88,11 +89,14 @@ class RecommenderSystem:
         self._uuid_to_idx = {}
         self._idx_to_uuid = {}
         self._norm_img_vecs = []
+        self._norm_text_vecs = []
         self._prompts_cache = []
         self._words_cache = []
         self._dim_buckets = defaultdict(list)
+        self._text_dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None  # Veïns ordenats (similitud descendent) de cada node.
+        self._text_neighbors = None
         self._topk = {}  # Top-k precalculat de cada node per a la Fase 2.
         self._preprocessed = False
 
@@ -157,14 +161,41 @@ class RecommenderSystem:
             return
 
         self._norm_img_vecs = [None] * n
+        self._norm_text_vecs = [None] * n
         self._prompts_cache = [""] * n
         self._words_cache = [set() for _ in range(n)]
         self._dim_buckets.clear()
+        self._text_dim_buckets.clear()
 
         for i, key in enumerate(self._keys):
             prompt_str = self._get_prompt_by_idx(i)
             self._prompts_cache[i] = prompt_str
             self._words_cache[i] = self._extract_words(prompt_str)
+
+            # Normalitzem els embeddings de text per a la Fase 3
+            raw_text_vec = self.vectors[key].get("text_embedding")
+
+            if raw_text_vec:
+                norm = math.sqrt(sum(x * x for x in raw_text_vec))
+
+                if norm > 0.0:
+                    inv_norm = 1.0 / norm
+                    text_vec = tuple(x * inv_norm for x in raw_text_vec)
+                else:
+                    text_vec = tuple(0.0 for _ in raw_text_vec)
+
+                self._norm_text_vecs[i] = text_vec
+
+                # Indexem les dimensions dominants dels embeddings de text
+                top_dims = heapq.nlargest(
+                    N_TOP_DIMS,
+                    range(len(text_vec)),
+                    key=lambda d: abs(text_vec[d])
+                )
+
+                for d in top_dims:
+                    sign = 1 if text_vec[d] >= 0.0 else -1
+                    self._text_dim_buckets[(d, sign)].append(i)
 
             raw_vec = self.vectors[key].get("image_embedding")
             if not raw_vec:
@@ -190,8 +221,9 @@ class RecommenderSystem:
                 sign = 1 if norm_vec[d] >= 0.0 else -1
                 self._dim_buckets[(d, sign)].append(i)
 
-        # Precalculem els veïns de cada imatge (Fase 2) i el graf de similitud k-NN (Fase 3)
+        # Precalculem els veïns de cada imatge (Fase 2) i els veïns de text (Fase 3)
         self._build_neighbors()
+        self._build_text_neighbors()
         self._build_similarity_graph()
         self._preprocessed = True
 
@@ -276,6 +308,65 @@ class RecommenderSystem:
             )
             self._neighbors[i] = nbrs
             self._topk[i] = [c for _, c in nbrs[:PRECOMPUTED_TOPK]]
+
+    def _build_text_neighbors(self) -> None:
+        """Calcula els veïns més similars utilitzant embeddings de text."""
+        if self._text_neighbors is not None:
+            return
+
+        n = len(self._keys)
+        self._text_neighbors = [[] for _ in range(n)]
+
+        vecs = self._norm_text_vecs
+        dot = self._dot_normalized
+        k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
+
+        for i in range(n):
+            v_i = vecs[i]
+
+            if v_i is None:
+                continue
+
+            # Filtrar candidats prometedors mitjançant les dimensions dominants
+            top_dims = heapq.nlargest(
+                N_TOP_DIMS,
+                range(len(v_i)),
+                key=lambda d: abs(v_i[d])
+            )
+
+            cand_counts = defaultdict(int)
+
+            for d in top_dims:
+                sign = 1 if v_i[d] >= 0.0 else -1
+
+                for c in self._text_dim_buckets.get((d, sign), ()):
+                    if c != i:
+                        cand_counts[c] += 1
+
+            if len(cand_counts) >= k_store:
+                candidates = heapq.nlargest(
+                    N_CANDIDATES,
+                    cand_counts.keys(),
+                    key=lambda c: cand_counts[c]
+                )
+            else:
+                candidates = [
+                    j for j in range(n)
+                    if j != i
+                ]
+
+            # Similitud exacta només sobre els candidats seleccionats
+            nbrs = heapq.nlargest(
+                k_store,
+                (
+                    (dot(v_i, vecs[c]), c)
+                    for c in candidates
+                    if vecs[c] is not None
+                ),
+                key=lambda x: x[0]
+            )
+
+            self._text_neighbors[i] = nbrs
 
     def _ids_from_indexes(self, idx_list, use_image_id_format):
         """Converteix índexs interns en identificadors (UUID d'ImageID o nom d'arxiu)."""
@@ -381,7 +472,12 @@ class RecommenderSystem:
 
         # Cada node es connecta amb els seus K_GRAPH veïns més similars amb prompt real
         for i in range(n):
-            valid_nbrs = [(sim, j) for sim, j in self._neighbors[i] if sim > 0.0 and prompts[j]]
+            valid_nbrs = [
+                (sim, j)
+                for sim, j in self._text_neighbors[i]
+                if sim > 0.0 and prompts[j]
+            ]
+
             for sim, j in valid_nbrs[:K_GRAPH]:
                 cost = self._edge_cost(sim)
                 if j not in edges[i] or cost < edges[i][j]:
