@@ -26,16 +26,12 @@ from datetime import datetime
 
 # Paràmetres ajustables (Fase 2 i Fase 3)
 K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
-COST_MODE = "pure"      # "pure" (1-sim) | "linear" (1-sim+0.65) | "hops" | "squared" | "angular" | "inverse".
+COST_MODE = "linear"    # Cost de l'aresta: "hops" | "linear" (1-sim) | "squared" ((1-sim)^2).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
 N_CANDIDATES = 400      # Candidats per node durant el preprocés.
-K_STORED = 18           # Veïns ordenats que es guarden per node (>= K_GRAPH i >= 10).
+K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
-
-# Penalitzacions a la cerca de camins (Fase 3). Versió anterior (83,76): 0.40 i 0.025.
-DUP_WORD_PENALTY = 0.0  # Per cada paraula d'un node intermedi repetida als extrems.
-LEN_PENALTY = 0.0       # Per cada paraula del prompt d'un node intermedi.
 
 STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
@@ -364,8 +360,6 @@ class RecommenderSystem:
     @staticmethod
     def _edge_cost(sim: float) -> float:
         """Cost d'una aresta del graf segons COST_MODE."""
-        if COST_MODE == "pure":
-            return max(0.0, 1.0 - sim) + 1e-6
         if COST_MODE == "hops":
             return 1.0
         if COST_MODE == "squared":
@@ -429,10 +423,7 @@ class RecommenderSystem:
         prev = {}
         pq = [(0.0, start_idx)]
         graph = self._graph
-        use_penalty = (DUP_WORD_PENALTY != 0.0 or LEN_PENALTY != 0.0)
-        endpoint_words = (
-            (self._words_cache[start_idx] | self._words_cache[goal_idx]) if use_penalty else None
-        )
+        endpoint_words = self._words_cache[start_idx] | self._words_cache[goal_idx]
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -444,14 +435,14 @@ class RecommenderSystem:
                 continue
 
             for v, w in graph[u]:
-                # Penalitzacions opcionals: paraules dels extrems repetides i prompts llargs
-                extra = 0.0
-                if use_penalty and v != goal_idx:
+                # Penalitzem duplicar paraules dels extrems i prompts massa llargs
+                dup_penalty = 0.0
+                if v != goal_idx:
                     v_words = self._words_cache[v]
                     dup_count = len(v_words & endpoint_words) if endpoint_words else 0
-                    extra = dup_count * DUP_WORD_PENALTY + len(v_words) * LEN_PENALTY
+                    dup_penalty = dup_count * 0.40 + len(v_words) * 0.025
 
-                nd = d + w + extra
+                nd = d + w + dup_penalty
                 if nd < dist.get(v, float("inf")):
                     dist[v] = nd
                     prev[v] = u
