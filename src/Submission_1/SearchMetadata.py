@@ -53,7 +53,11 @@ Notes:
 - Els operadors lògics NO modifiquen les llistes originals
 - Aquests mètodes NO retornen objectes Gallery, sinó llistes simples
 """
+from bisect import bisect_right
+
 import cfg
+
+_SEP = "\x00"  # Separador entre valors; no pot aparèixer dins d'una subcadena vàlida.
 
 
 class SearchMetadata:
@@ -75,23 +79,42 @@ class SearchMetadata:
             self._cached_count = n
 
     def _get_cached_field(self, nom_getter: str, images_dict: dict):
-        """Prepara i retorna la llista de parells (uuid, valor_str) d'un camp."""
-        entries = self._field_cache.get(nom_getter)
-        if entries is not None:
-            return entries
+        """
+        Prepara i retorna (uuids, valors, text_unit, offsets) d'un camp.
+        - uuids/valors: només les imatges amb valor (sense None).
+        - text_unit: tots els valors units amb un separador.
+        - offsets: posició d'inici de cada valor dins de text_unit
+          (None si algun valor conté el separador: cal fer servir el bucle clàssic).
+        """
+        cached = self._field_cache.get(nom_getter)
+        if cached is not None:
+            return cached
 
         getter = getattr(self._image_data, nom_getter, None)
         if getter is None:
             return None
 
-        entries = []
+        uuids = []
+        valors = []
         for uuid in images_dict:
             valor = getter(uuid)
             if valor is not None and valor != "None":
-                entries.append((uuid, str(valor)))
+                uuids.append(uuid)
+                valors.append(str(valor))
 
-        self._field_cache[nom_getter] = entries
-        return entries
+        offsets = None
+        text_unit = ""
+        if not any(_SEP in v for v in valors):
+            offsets = []
+            pos = 0
+            for v in valors:
+                offsets.append(pos)
+                pos += len(v) + 1
+            text_unit = _SEP.join(valors)
+
+        cached = (uuids, valors, text_unit, offsets)
+        self._field_cache[nom_getter] = cached
+        return cached
 
     def _cercar(self, nom_getter: str, sub) -> list:
         """Busca una subcadena en un camp de metadades i retorna els UUID coincidents."""
@@ -107,12 +130,31 @@ class SearchMetadata:
 
         self._sync_cache(images_dict)
         sub_str = str(sub)
-        entries = self._get_cached_field(nom_getter, images_dict)
-        if entries is None:
+        cached = self._get_cached_field(nom_getter, images_dict)
+        if cached is None:
             return llista_uuids
 
-        # Recorre les imatges registrades i consulta el valor del camp indicat.
-        for uuid, valor_str in entries:
+        uuids, valors, text_unit, offsets = cached
+
+        # Subcadena buida: coincideix amb tots els valors (igual que str.find).
+        if sub_str == "":
+            return list(uuids)
+
+        # Camí ràpid: una sola cerca contínua en C sobre el text unit.
+        if offsets is not None and _SEP not in sub_str:
+            n = len(uuids)
+            find = text_unit.find
+            pos = find(sub_str)
+            while pos != -1:
+                i = bisect_right(offsets, pos) - 1
+                llista_uuids.append(uuids[i])
+                if i + 1 >= n:
+                    break
+                pos = find(sub_str, offsets[i + 1])
+            return llista_uuids
+
+        # Camí de reserva: bucle clàssic.
+        for uuid, valor_str in zip(uuids, valors):
             if valor_str.find(sub_str) != -1:
                 llista_uuids.append(uuid)
 
