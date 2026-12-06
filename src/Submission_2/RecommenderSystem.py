@@ -24,9 +24,9 @@ from operator import mul
 
 K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
 COST_MODE = "linear"    # "hops" | "linear" (1-sim) | "squared" ((1-sim)^2) | "angular" | "inverse".
-HOP_COST = 0.65         # Cost fix per salt en mode "linear" (més alt = camins més curts).
-DUP_PENALTY = 0.40      # Penalització per paraula repetida respecte als extrems.
-LEN_PENALTY = 0.025     # Penalització per paraula del prompt (prompts llargs).
+HOP_COST = 0.0          # Cost fix per salt en mode "linear".
+DUP_PENALTY = 0.0       # Penalització per paraula repetida respecte als extrems.
+LEN_PENALTY = 0.0       # Penalització per paraula del prompt.
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
 N_TOP_DIMS = 12         # Dimensions dominants indexades per vector (camí sense numpy).
 N_CANDIDATES = 400      # Candidats per node durant el preprocés (camí sense numpy).
@@ -176,7 +176,7 @@ class RecommenderSystem:
     def _dot_normalized(v1, v2) -> float:
         return sum(map(mul, v1, v2))
 
-  
+   
     def _build_neighbors(self) -> None:
         if self._neighbors is not None:
             return
@@ -270,13 +270,8 @@ class RecommenderSystem:
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
 
- 
     def _best_bridge(self, start_idx: int, goal_idx: int):
-        """Node intermedi m que minimitza el cost del camí start -> m -> goal amb
-        cost d'aresta (1 - sim), és a dir, el que maximitza sim(s,m) + sim(m,g).
-
-        Python pur: com que sim(s,m) + sim(m,g) = m . (s + g), n'hi ha prou amb
-        UN producte escalar per imatge (10.000 productes de 512 dimensions)."""
+        """Respaldo si el graf k-NN no connecta start_idx i goal_idx."""
         vecs = self._norm_img_vecs
         prompts = self._prompts_cache
         w = [x + y for x, y in zip(vecs[start_idx], vecs[goal_idx])]
@@ -351,8 +346,7 @@ class RecommenderSystem:
         return ""
 
     def _shortest_path(self, start_idx: int, goal_idx: int):
-        """Dijkstra sobre el graf k-NN. La penalització per node es calcula
-        un sol cop per consulta."""
+        """Dijkstra sobre el graf k-NN."""
         INF = float("inf")
         dist = {start_idx: 0.0}
         prev = {}
@@ -361,7 +355,7 @@ class RecommenderSystem:
         words = self._words_cache
         wlen = self._wlen
         endpoint_words = words[start_idx] | words[goal_idx]
-        pen = {}  # penalització per node, memoitzada
+        pen = {}
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -371,7 +365,7 @@ class RecommenderSystem:
                 continue
 
             for v, w in graph[u]:
-                if v == goal_idx:
+                if v == goal_idx or (DUP_PENALTY == 0.0 and LEN_PENALTY == 0.0):
                     nd = d + w
                 else:
                     p = pen.get(v)
@@ -407,13 +401,13 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        path_indices = None
-        if self._norm_img_vecs[start_idx] is not None and self._norm_img_vecs[goal_idx] is not None:
+        path_indices = self._shortest_path(start_idx, goal_idx)
+
+        if path_indices is None and self._norm_img_vecs[start_idx] is not None and self._norm_img_vecs[goal_idx] is not None:
             mid = self._best_bridge(start_idx, goal_idx)
             if mid is not None:
                 path_indices = [start_idx, mid, goal_idx]
-        if path_indices is None:
-            path_indices = self._shortest_path(start_idx, goal_idx)
+
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
