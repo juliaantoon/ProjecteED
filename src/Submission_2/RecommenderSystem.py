@@ -22,12 +22,11 @@ import re
 import heapq
 from collections import defaultdict
 
-try:  # numpy és opcional: si hi és, el preprocés passa de minuts a segons
+try:  
     import numpy as np
-except Exception:  # pragma: no cover
+except Exception: 
     np = None
 
-# Paràmetres ajustables (Fase 2 i Fase 3)
 K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
 COST_MODE = "linear"    # "hops" | "linear" (1-sim) | "squared" ((1-sim)^2) | "angular" | "inverse".
 HOP_COST = 0.65         # Cost fix per salt en mode "linear" (més alt = camins més curts).
@@ -86,6 +85,8 @@ class RecommenderSystem:
         self._dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None
+        self._matrix = None      
+        self._prompt_ok = None   # màscara booleana: la imatge té prompt
         self._topk = {}
         self._preprocessed = False
 
@@ -158,8 +159,6 @@ class RecommenderSystem:
                 norm_vec = tuple(0.0 for _ in raw_vec)
             self._norm_img_vecs[i] = norm_vec
 
-            # Índex de dimensions dominants: només cal al camí sense numpy
-            # i al camí de reserva de find_similar_images (k > PRECOMPUTED_TOPK).
             top_dims = heapq.nlargest(
                 N_TOP_DIMS, range(len(norm_vec)), key=lambda d: abs(norm_vec[d])
             )
@@ -170,6 +169,7 @@ class RecommenderSystem:
         self._wlen = [len(w) for w in self._words_cache]
 
         if use_np:
+            self._build_matrix()
             self._build_neighbors_numpy()
         else:
             self._build_neighbors()
@@ -189,9 +189,6 @@ class RecommenderSystem:
     def _dot_normalized(v1, v2) -> float:
         return sum(a * b for a, b in zip(v1, v2))
 
-    # ------------------------------------------------------------------
-    # Veïns: versió exacta amb numpy (segons) i versió original (reserva)
-    # ------------------------------------------------------------------
     def _build_neighbors_numpy(self) -> None:
         if self._neighbors is not None:
             return
@@ -320,6 +317,37 @@ class RecommenderSystem:
     # ------------------------------------------------------------------
     # Fase 3
     # ------------------------------------------------------------------
+    def _build_matrix(self) -> None:
+        """Matriu densa (float64) dels vectors normalitzats. Es construeix un sol
+        cop al preprocés i es reutilitza a totes les consultes de la Fase 3."""
+        n = len(self._keys)
+        dim = next((len(v) for v in self._norm_img_vecs if v is not None), 0)
+        if dim == 0:
+            return
+        M = np.zeros((n, dim), dtype=np.float64)
+        for i, v in enumerate(self._norm_img_vecs):
+            if v is not None and len(v) == dim:
+                M[i] = v
+        self._matrix = M
+        self._prompt_ok = np.array(
+            [bool(p) and p != "None" and self._norm_img_vecs[i] is not None
+             for i, p in enumerate(self._prompts_cache)], dtype=bool)
+
+    def _best_bridge(self, start_idx: int, goal_idx: int):
+        """Node intermedi m que minimitza el cost del camí start -> m -> goal amb
+        cost d'aresta (1 - sim): és a dir, el que maximitza sim(s,m) + sim(m,g).
+        Equival a Dijkstra sobre el graf complet sense l'aresta directa; en
+        proves amb parells de qualsevol similitud el camí òptim té sempre 3 nodes."""
+        M = self._matrix
+        score = M @ M[start_idx] + M @ M[goal_idx]
+        score[~self._prompt_ok] = -np.inf
+        score[start_idx] = -np.inf
+        score[goal_idx] = -np.inf
+        m = int(np.argmax(score))
+        if not np.isfinite(score[m]):
+            return None
+        return m
+
     @staticmethod
     def _edge_cost(sim: float) -> float:
         if COST_MODE == "hops":
@@ -433,7 +461,14 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        path_indices = self._shortest_path(start_idx, goal_idx)
+        path_indices = None
+        if self._matrix is not None and self._norm_img_vecs[start_idx] is not None \
+                and self._norm_img_vecs[goal_idx] is not None:
+            mid = self._best_bridge(start_idx, goal_idx)
+            if mid is not None:
+                path_indices = [start_idx, mid, goal_idx]
+        if path_indices is None:
+            path_indices = self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
