@@ -23,14 +23,14 @@ import heapq
 from collections import defaultdict
 from operator import mul
 
-K_GRAPH = 18            # Veïns per node al graf de transicions 
+K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
 COST_MODE = "linear"    # "hops" | "linear" (1-sim) | "squared" ((1-sim)^2) | "angular" | "inverse".
 HOP_COST = 0.65         # Cost fix per salt en mode "linear" (més alt = camins més curts).
 DUP_PENALTY = 0.40      # Penalització per paraula repetida respecte als extrems.
 LEN_PENALTY = 0.025     # Penalització per paraula del prompt (prompts llargs).
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
-N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
-N_CANDIDATES = 400      # Candidats per node durant el preprocés.
+N_TOP_DIMS = 12         # Dimensions dominants indexades per vector (camí sense numpy).
+N_CANDIDATES = 400      # Candidats per node durant el preprocés (camí sense numpy).
 K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
 
@@ -77,7 +77,6 @@ class RecommenderSystem:
         self._prompts_cache = []
         self._words_cache = []
         self._wlen = []
-        self._prompt_indices = []  
         self._dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None
@@ -133,9 +132,7 @@ class RecommenderSystem:
         self._norm_img_vecs = [None] * n
         self._prompts_cache = [""] * n
         self._words_cache = [frozenset() for _ in range(n)]
-        self._prompt_indices = []
         self._dim_buckets.clear()
-        top_dims_cache = [None] * n
 
         for i, key in enumerate(self._keys):
             prompt_str = self._get_prompt_by_idx(i)
@@ -146,7 +143,7 @@ class RecommenderSystem:
             if not raw_vec:
                 continue
 
-            norm = math.sqrt(sum(map(mul, raw_vec, raw_vec)))
+            norm = math.sqrt(sum(x * x for x in raw_vec))
             if norm > 0.0:
                 inv_norm = 1.0 / norm
                 norm_vec = tuple(x * inv_norm for x in raw_vec)
@@ -154,23 +151,18 @@ class RecommenderSystem:
                 norm_vec = tuple(0.0 for _ in raw_vec)
             self._norm_img_vecs[i] = norm_vec
 
-            if prompt_str and prompt_str != "None":
-                self._prompt_indices.append(i)
-
+            # Índex de dimensions dominants: només cal al camí sense numpy
+            # i al camí de reserva de find_similar_images (k > PRECOMPUTED_TOPK).
             top_dims = heapq.nlargest(
                 N_TOP_DIMS, range(len(norm_vec)), key=lambda d: abs(norm_vec[d])
             )
-            buckets_i = tuple((d, 1 if norm_vec[d] >= 0.0 else -1) for d in top_dims)
-            top_dims_cache[i] = buckets_i
-            for bucket_key in buckets_i:
-                self._dim_buckets[bucket_key].append(i)
+            for d in top_dims:
+                sign = 1 if norm_vec[d] >= 0.0 else -1
+                self._dim_buckets[(d, sign)].append(i)
 
         self._wlen = [len(w) for w in self._words_cache]
 
-        # Alliberem el diccionari original del JSON per estalviar memòria RAM
-        self.vectors = None
-
-        self._build_neighbors(top_dims_cache)
+        self._build_neighbors()
         self._build_similarity_graph()
         self._preprocessed = True
 
@@ -178,16 +170,17 @@ class RecommenderSystem:
     def cosine_similarity(vec_a, vec_b):
         if not vec_a or not vec_b:
             return 0.0
-        dot = sum(map(mul, vec_a, vec_b))
-        norm_a = math.sqrt(sum(map(mul, vec_a, vec_a)))
-        norm_b = math.sqrt(sum(map(mul, vec_b, vec_b)))
+        dot = sum(a * b for a, b in zip(vec_a, vec_b))
+        norm_a = sum(a * a for a in vec_a) ** 0.5
+        norm_b = sum(b * b for b in vec_b) ** 0.5
         return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
 
     @staticmethod
     def _dot_normalized(v1, v2) -> float:
-        return sum(map(mul, v1, v2))
+        return sum(a * b for a, b in zip(v1, v2))
 
-    def _build_neighbors(self, top_dims_cache) -> None:
+ 
+    def _build_neighbors(self) -> None:
         if self._neighbors is not None:
             return
 
@@ -195,7 +188,7 @@ class RecommenderSystem:
         self._neighbors = [[] for _ in range(n)]
         self._topk = {}
         vecs = self._norm_img_vecs
-        dim_buckets = self._dim_buckets
+        dot = self._dot_normalized
         k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
 
         for i in range(n):
@@ -203,22 +196,22 @@ class RecommenderSystem:
             if v_i is None:
                 continue
 
+            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(v_i)), key=lambda d: abs(v_i[d]))
             cand_counts = defaultdict(int)
-            for bucket_key in top_dims_cache[i]:
-                for c in dim_buckets.get(bucket_key, ()):
+            for d in top_dims:
+                sign = 1 if v_i[d] >= 0.0 else -1
+                for c in self._dim_buckets.get((d, sign), ()):
                     if c != i:
                         cand_counts[c] += 1
 
             if len(cand_counts) >= k_store:
-                candidates = heapq.nlargest(
-                    N_CANDIDATES, cand_counts.keys(), key=cand_counts.__getitem__
-                )
+                candidates = heapq.nlargest(N_CANDIDATES, cand_counts.keys(), key=lambda c: cand_counts[c])
             else:
-                candidates = [j for j in range(n) if j != i and vecs[j] is not None]
+                candidates = [j for j in range(n) if j != i]
 
             nbrs = heapq.nlargest(
                 k_store,
-                ((sum(map(mul, v_i, vecs[c])), c) for c in candidates),
+                ((dot(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
                 key=lambda x: x[0]
             )
             self._neighbors[i] = nbrs
@@ -265,15 +258,14 @@ class RecommenderSystem:
                     candidate_counts[cand_idx] += 1
 
         if len(candidate_counts) >= k:
-            candidates = heapq.nlargest(
-                450, candidate_counts.keys(), key=candidate_counts.__getitem__
-            )
+            candidates = heapq.nlargest(450, candidate_counts.keys(), key=lambda idx: candidate_counts[idx])
         else:
             candidates = [i for i in range(len(self._keys)) if i != q_idx]
 
+        dot = self._dot_normalized
         vecs = self._norm_img_vecs
         scored = [
-            (sum(map(mul, q_vec, vecs[c_idx])), c_idx)
+            (dot(q_vec, vecs[c_idx]), c_idx)
             for c_idx in candidates
             if vecs[c_idx] is not None
         ]
@@ -283,26 +275,29 @@ class RecommenderSystem:
 
 
     def _best_bridge(self, start_idx: int, goal_idx: int):
-        """Node intermedi m que maximitza sim(s, m) + sim(m, g) = v_m · (v_s + v_g)
-        en Python pur, considerant només imatges amb prompt vàlid."""
-        v_s = self._norm_img_vecs[start_idx]
-        v_g = self._norm_img_vecs[goal_idx]
-        if v_s is None or v_g is None:
-            return None
+        """Node intermedi m que minimitza el cost del camí start -> m -> goal amb
+        cost d'aresta (1 - sim), és a dir, el que maximitza sim(s,m) + sim(m,g).
+        Equival a Dijkstra sobre el graf complet sense l'aresta directa (en les
+        proves el camí òptim ha tingut sempre 3 nodes).
 
-        v_sum = tuple(a + b for a, b in zip(v_s, v_g))
+        Python pur: com que sim(s,m) + sim(m,g) = m . (s + g), n'hi ha prou amb
+        UN producte escalar per imatge (10.000 productes de 512 dimensions)."""
         vecs = self._norm_img_vecs
-
-        best_m = None
-        best_score = -float("inf")
-        for m in self._prompt_indices:
-            if m == start_idx or m == goal_idx:
+        prompts = self._prompts_cache
+        w = [x + y for x, y in zip(vecs[start_idx], vecs[goal_idx])]
+        best_idx = None
+        best_score = -math.inf
+        for i, v in enumerate(vecs):
+            if v is None or i == start_idx or i == goal_idx:
                 continue
-            score = sum(map(mul, vecs[m], v_sum))
+            p = prompts[i]
+            if not p or p == "None":
+                continue
+            score = sum(map(mul, v, w))
             if score > best_score:
                 best_score = score
-                best_m = m
-        return best_m
+                best_idx = i
+        return best_idx
 
     @staticmethod
     def _edge_cost(sim: float) -> float:
@@ -361,7 +356,8 @@ class RecommenderSystem:
         return ""
 
     def _shortest_path(self, start_idx: int, goal_idx: int):
-        """Dijkstra sobre el graf k-NN com a alternativa de suport."""
+        """Dijkstra sobre el graf k-NN. La penalització per node es calcula
+        un sol cop per consulta (abans es recalculava a cada aresta)."""
         INF = float("inf")
         dist = {start_idx: 0.0}
         prev = {}
@@ -370,7 +366,7 @@ class RecommenderSystem:
         words = self._words_cache
         wlen = self._wlen
         endpoint_words = words[start_idx] | words[goal_idx]
-        pen = {}
+        pen = {}  # penalització per node, memoitzada
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -417,12 +413,12 @@ class RecommenderSystem:
             return [p] if p else []
 
         path_indices = None
-        mid = self._best_bridge(start_idx, goal_idx)
-        if mid is not None:
-            path_indices = [start_idx, mid, goal_idx]
-        else:
+        if self._norm_img_vecs[start_idx] is not None and self._norm_img_vecs[goal_idx] is not None:
+            mid = self._best_bridge(start_idx, goal_idx)
+            if mid is not None:
+                path_indices = [start_idx, mid, goal_idx]
+        if path_indices is None:
             path_indices = self._shortest_path(start_idx, goal_idx)
-
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
