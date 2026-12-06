@@ -71,17 +71,14 @@ class ImageData:
 
         file_path = self._images[u]["file"]
 
-        # Determina la ruta completa del fitxer.
-        if os.path.isabs(file_path):
+        # Determina la ruta completa del fitxer de manera segura.
+        root_dir = getattr(cfg, "ROOT_DIR", "")
+        if os.path.isabs(file_path) and os.path.isfile(file_path):
             full_path = file_path
         else:
-            root_dir = getattr(cfg, "ROOT_DIR", "")
             full_path = os.path.join(root_dir, file_path)
-
-            # Si la ruta no existeix, prova eliminant el prefix ../.
             if not os.path.isfile(full_path):
-                alt_name = file_path.removeprefix("../") if hasattr(file_path, "removeprefix") else file_path.replace("../", "")
-                alternative = os.path.join(root_dir, alt_name)
+                alternative = os.path.join(root_dir, os.path.basename(file_path))
                 if os.path.isfile(alternative):
                     full_path = alternative
 
