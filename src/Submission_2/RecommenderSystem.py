@@ -21,8 +21,13 @@ import math
 import re
 import heapq
 from collections import defaultdict
-from operator import mul
 
+try:  # numpy és opcional: si hi és, el preprocés passa de minuts a segons
+    import numpy as np
+except Exception:  # pragma: no cover
+    np = None
+
+# Paràmetres ajustables (Fase 2 i Fase 3)
 K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
 COST_MODE = "linear"    # "hops" | "linear" (1-sim) | "squared" ((1-sim)^2) | "angular" | "inverse".
 HOP_COST = 0.65         # Cost fix per salt en mode "linear" (més alt = camins més curts).
@@ -33,6 +38,7 @@ N_TOP_DIMS = 12         # Dimensions dominants indexades per vector (camí sense
 N_CANDIDATES = 400      # Candidats per node durant el preprocés (camí sense numpy).
 K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
+CHUNK = 500             # Files per bloc en el producte matricial (numpy).
 
 STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
@@ -133,6 +139,7 @@ class RecommenderSystem:
         self._prompts_cache = [""] * n
         self._words_cache = [frozenset() for _ in range(n)]
         self._dim_buckets.clear()
+        use_np = np is not None
 
         for i, key in enumerate(self._keys):
             prompt_str = self._get_prompt_by_idx(i)
@@ -162,7 +169,10 @@ class RecommenderSystem:
 
         self._wlen = [len(w) for w in self._words_cache]
 
-        self._build_neighbors()
+        if use_np:
+            self._build_neighbors_numpy()
+        else:
+            self._build_neighbors()
         self._build_similarity_graph()
         self._preprocessed = True
 
@@ -179,6 +189,40 @@ class RecommenderSystem:
     def _dot_normalized(v1, v2) -> float:
         return sum(a * b for a, b in zip(v1, v2))
 
+    # ------------------------------------------------------------------
+    # Veïns: versió exacta amb numpy (segons) i versió original (reserva)
+    # ------------------------------------------------------------------
+    def _build_neighbors_numpy(self) -> None:
+        if self._neighbors is not None:
+            return
+
+        n = len(self._keys)
+        self._neighbors = [[] for _ in range(n)]
+        self._topk = {}
+        k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
+
+        valid = [i for i in range(n) if self._norm_img_vecs[i] is not None]
+        if len(valid) < 2:
+            return
+        valid_arr = np.array(valid, dtype=np.int64)
+        M = np.array([self._norm_img_vecs[i] for i in valid], dtype=np.float32)
+        m = len(valid)
+        k = min(k_store, m - 1)
+
+        for start in range(0, m, CHUNK):
+            end = min(start + CHUNK, m)
+            S = M[start:end] @ M.T                      # (chunk, m)
+            rows = np.arange(end - start)
+            S[rows, np.arange(start, end)] = -np.inf    # excloure-se a si mateix
+            part = np.argpartition(-S, k - 1, axis=1)[:, :k]
+            for r in range(end - start):
+                cols = part[r]
+                sims = S[r, cols]
+                order = np.argsort(-sims, kind="stable")
+                i = valid[start + r]
+                nbrs = [(float(sims[o]), int(valid_arr[cols[o]])) for o in order]
+                self._neighbors[i] = nbrs
+                self._topk[i] = [c for _, c in nbrs[:PRECOMPUTED_TOPK]]
 
     def _build_neighbors(self) -> None:
         if self._neighbors is not None:
@@ -273,31 +317,9 @@ class RecommenderSystem:
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
 
-    def _best_bridge(self, start_idx: int, goal_idx: int):
-        """Node intermedi m que minimitza el cost del camí start -> m -> goal amb
-        cost d'aresta (1 - sim), és a dir, el que maximitza sim(s,m) + sim(m,g).
-        Equival a Dijkstra sobre el graf complet sense l'aresta directa (en les
-        proves el camí òptim ha tingut sempre 3 nodes).
-
-        Python pur: com que sim(s,m) + sim(m,g) = m . (s + g), n'hi ha prou amb
-        UN producte escalar per imatge (10.000 productes de 512 dimensions)."""
-        vecs = self._norm_img_vecs
-        prompts = self._prompts_cache
-        w = [x + y for x, y in zip(vecs[start_idx], vecs[goal_idx])]
-        best_idx = None
-        best_score = -math.inf
-        for i, v in enumerate(vecs):
-            if v is None or i == start_idx or i == goal_idx:
-                continue
-            p = prompts[i]
-            if not p or p == "None":
-                continue
-            score = sum(map(mul, v, w))
-            if score > best_score:
-                best_score = score
-                best_idx = i
-        return best_idx
-
+    # ------------------------------------------------------------------
+    # Fase 3
+    # ------------------------------------------------------------------
     @staticmethod
     def _edge_cost(sim: float) -> float:
         if COST_MODE == "hops":
@@ -411,13 +433,7 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        path_indices = None
-        if self._norm_img_vecs[start_idx] is not None and self._norm_img_vecs[goal_idx] is not None:
-            mid = self._best_bridge(start_idx, goal_idx)
-            if mid is not None:
-                path_indices = [start_idx, mid, goal_idx]
-        if path_indices is None:
-            path_indices = self._shortest_path(start_idx, goal_idx)
+        path_indices = self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
