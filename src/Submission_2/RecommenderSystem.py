@@ -179,7 +179,7 @@ class RecommenderSystem:
     def _dot_normalized(v1, v2) -> float:
         return sum(a * b for a, b in zip(v1, v2))
 
- 
+
     def _build_neighbors(self) -> None:
         if self._neighbors is not None:
             return
@@ -272,7 +272,6 @@ class RecommenderSystem:
         top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
-
 
     def _best_bridge(self, start_idx: int, goal_idx: int):
         """Node intermedi m que minimitza el cost del camí start -> m -> goal amb
