@@ -12,8 +12,17 @@ Notes:
 - Tots els camps de metadades es guarden com a strings
 """
 import os
+import re
+import math
 from PIL import Image
 import cfg
+
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9àèéíòóúüçñÀÈÉÍÒÓÚÜÇÑ]+")
+_STOP = {
+    "the", "and", "with", "for", "an", "of", "in", "on", "at", "to", "is",
+    "are", "by", "from", "very", "high", "quality", "best", "masterpiece",
+    "none",
+}
 
 
 class ImageData:
@@ -23,6 +32,9 @@ class ImageData:
         """Inicialitza el diccionari d'imatges i la referència a ImageID."""
         self._images = {}  # Diccionari amb les dades de cada imatge, identificada pel seu UUID.
         self._image_id = image_id  # Referència a la classe ImageID.
+        self._pp_cache = None  # Cau dels vectors TF-IDF: (vectors, prompts) o None si no és vàlida.
+        self._pp_k = 150  # Nombre màxim de candidates després de la poda.
+        self._pp_beam = 5  # Amplada del beam search.
 
     def add_image(self, uuid: str, file: str) -> None:
         """Registra una imatge sense llegir encara les seves dades del disc."""
@@ -52,12 +64,14 @@ class ImageData:
             "created_date": None,
             "dimensions": None
         }
+        self._pp_cache = None  # Invalida la cau del camí de prompts.
 
     def remove_image(self, uuid: str) -> None:
         """Elimina una imatge del registre a partir del seu UUID."""
         u = str(uuid)
         if u in self._images:
             del self._images[u]
+            self._pp_cache = None  # Invalida la cau del camí de prompts.
 
     def load_metadata(self, uuid: str) -> None:
         """Carrega les dimensions i les metadades d'una imatge."""
@@ -69,16 +83,20 @@ class ImageData:
                 raise FileNotFoundError(f"UUID '{u}' desconegut.")
             return
 
+        self._pp_cache = None  # Les metadades canvien: invalida la cau.
         file_path = self._images[u]["file"]
 
-        # Determina la ruta completa del fitxer de manera segura.
-        root_dir = getattr(cfg, "ROOT_DIR", "")
-        if os.path.isabs(file_path) and os.path.isfile(file_path):
+        # Determina la ruta completa del fitxer.
+        if os.path.isabs(file_path):
             full_path = file_path
         else:
+            root_dir = getattr(cfg, "ROOT_DIR", "")
             full_path = os.path.join(root_dir, file_path)
+
+            # Si la ruta no existeix, prova eliminant el prefix ../.
             if not os.path.isfile(full_path):
-                alternative = os.path.join(root_dir, os.path.basename(file_path))
+                alt_name = file_path.removeprefix("../") if hasattr(file_path, "removeprefix") else file_path.replace("../", "")
+                alternative = os.path.join(root_dir, alt_name)
                 if os.path.isfile(alternative):
                     full_path = alternative
 
@@ -196,6 +214,145 @@ class ImageData:
         if u not in self._images:
             return None
         return self._images[u].get("dimensions")
+
+    # ------------------------------------------------------------------
+    # Camí de prompts entre dues imatges
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _pp_tokens(text: str) -> list:
+        """Divideix un prompt en paraules clau en minúscules, sense stopwords."""
+        return [t for t in (w.lower() for w in _TOKEN_RE.findall(text))
+                if len(t) > 2 and t not in _STOP]
+
+    @staticmethod
+    def _pp_cos(a: dict, b: dict) -> float:
+        """Similitud cosinus de dos vectors dispersos ja normalitzats."""
+        if len(a) > len(b):
+            a, b = b, a
+        return sum(v * b.get(t, 0.0) for t, v in a.items())
+
+    def _pp_prompt(self, u: str):
+        """Retorna el prompt d'una imatge, carregant-ne les metadades si cal."""
+        p = self.get_prompt(u)
+        if p is None:
+            try:
+                self.load_metadata(u)
+            except Exception:
+                return None
+            p = self.get_prompt(u)
+        if p is None or p == "None" or not p.strip():
+            return None
+        return p
+
+    def _pp_build(self):
+        """Construeix (o reutilitza) els vectors TF-IDF de tots els prompts."""
+        if self._pp_cache is not None:
+            return self._pp_cache
+
+        prompts = {}
+        docs = {}
+        for u in list(self._images):
+            p = self._pp_prompt(u)
+            if p is None:
+                continue
+            toks = self._pp_tokens(p)
+            if toks:
+                prompts[u] = p
+                docs[u] = toks
+
+        # IDF: les paraules rares pesen més que les molt comunes.
+        df = {}
+        for toks in docs.values():
+            for t in set(toks):
+                df[t] = df.get(t, 0) + 1
+        n = max(len(docs), 1)
+        idf = {t: math.log((1 + n) / (1 + c)) + 1.0 for t, c in df.items()}
+
+        # TF-IDF amb norma 1: així el cosinus és un simple producte escalar.
+        vecs = {}
+        for u, toks in docs.items():
+            tf = {}
+            for t in toks:
+                tf[t] = tf.get(t, 0) + 1
+            vec = {t: c * idf[t] for t, c in tf.items()}
+            norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
+            vecs[u] = {t: v / norm for t, v in vec.items()}
+
+        self._pp_cache = (vecs, prompts)
+        return self._pp_cache
+
+    def path_uuids(self, uuid_a: str, uuid_b: str, n_steps: int = 5) -> list:
+        """Retorna els UUID dels passos intermedis entre A i B (sense A ni B)."""
+        if uuid_a is None or uuid_b is None or n_steps is None or n_steps <= 0:
+            return []
+        a, b = str(uuid_a), str(uuid_b)
+        if a == b or a not in self._images or b not in self._images:
+            return []
+
+        vecs, prompts = self._pp_build()
+        if a not in vecs or b not in vecs:
+            return []
+
+        va, vb = vecs[a], vecs[b]
+
+        # 1) Poda: puntuar totes les imatges i guardar les K millors.
+        #    Es descarten prompts repetits o idèntics als dels extrems.
+        scored = []
+        for u, vec in vecs.items():
+            if u == a or u == b:
+                continue
+            sa, sb = self._pp_cos(vec, va), self._pp_cos(vec, vb)
+            scored.append((sa + sb, u, sa, sb))
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        vistos = {prompts[a], prompts[b]}
+        cands = []
+        for _, u, sa, sb in scored:
+            p = prompts[u]
+            if p in vistos:
+                continue
+            vistos.add(p)
+            cands.append((u, sa, sb))
+            if len(cands) >= self._pp_k:
+                break
+        if not cands:
+            return []
+
+        # Posició de cada candidata sobre l'eix A (0) -> B (1).
+        pos = {u: sa / (sa + sb + 1e-9) for u, sa, sb in cands}
+        ids = list(pos)
+        steps = min(n_steps, len(ids))
+
+        # 2) Beam search: estat = (puntuació acumulada, camí, usats).
+        beam = [(0.0, [], frozenset())]
+        for i in range(1, steps + 1):
+            target = i / (steps + 1)
+            seguents = []
+            for score, cami, usats in beam:
+                prev = vecs[cami[-1]] if cami else va
+                for u in ids:
+                    if u in usats:
+                        continue
+                    s = self._pp_cos(vecs[u], prev) - 1.5 * abs(pos[u] - target)
+                    seguents.append((score + s, cami + [u], usats | {u}))
+            seguents.sort(key=lambda x: x[0], reverse=True)
+            beam = seguents[: self._pp_beam]
+
+        # L'últim node intermedi ha de ser proper a B.
+        millor = max(beam, key=lambda st: st[0] + self._pp_cos(vecs[st[1][-1]], vb))
+        return list(millor[1])
+
+    def path_prompts(self, uuid_a: str, uuid_b: str, n_steps: int = 5) -> list:
+        """Retorna els prompts dels passos intermedis entre A i B."""
+        uuids = self.path_uuids(uuid_a, uuid_b, n_steps)
+        if not uuids:
+            return []
+        prompts = self._pp_build()[1]
+        return [prompts[u] for u in uuids]
+
+    def path_queries(self, pairs, n_steps: int = 5) -> list:
+        """Processa diverses consultes [(origen, destí), ...]."""
+        return [self.path_prompts(a, b, n_steps) for a, b in pairs]
 
     def __len__(self) -> int:
         """Retorna el nombre d'imatges registrades."""
