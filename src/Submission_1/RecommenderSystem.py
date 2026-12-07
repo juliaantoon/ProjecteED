@@ -15,7 +15,6 @@ try:  # numpy és opcional: si hi és, el preprocés passa de minuts a segons
 except Exception:  # pragma: no cover
     np = None
 
-# Paràmetres ajustables (Fase 2 i Fase 3)
 K_GRAPH = 18            # Veïns per node al graf de transicions (Fase 3).
 COST_MODE = "linear"    # "hops" | "linear" (1-sim) | "squared" ((1-sim)^2) | "angular" | "inverse".
 HOP_COST = 0.65         # Cost fix per salt en mode "linear" (més alt = camins més curts).
@@ -177,9 +176,7 @@ class RecommenderSystem:
     def _dot_normalized(v1, v2) -> float:
         return sum(a * b for a, b in zip(v1, v2))
 
-    # ------------------------------------------------------------------
-    # Veïns: versió exacta amb numpy (segons) i versió original (reserva)
-    # ------------------------------------------------------------------
+   
     def _build_neighbors_numpy(self) -> None:
         if self._neighbors is not None:
             return
@@ -305,9 +302,7 @@ class RecommenderSystem:
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
 
-    # ------------------------------------------------------------------
-    # Fase 3
-    # ------------------------------------------------------------------
+
     @staticmethod
     def _edge_cost(sim: float) -> float:
         if COST_MODE == "hops":
