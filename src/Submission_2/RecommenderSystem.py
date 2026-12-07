@@ -33,7 +33,7 @@ N_CANDIDATES = 400      # Candidats per node durant el preprocés.
 K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
 
-STOP_WORDS = {
+STOP_WORDS = { 
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
     'with', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had',
     'do', 'does', 'did', 'will', 'would', 'should', 'could', 'may', 'might', 'must',
