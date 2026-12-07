@@ -28,8 +28,8 @@ HOP_COST = 0.0          # Cost fix per salt en mode "linear".
 DUP_PENALTY = 0.0       # Penalització per paraula repetida respecte als extrems.
 LEN_PENALTY = 0.0       # Penalització per paraula del prompt.
 SYMMETRIC = True        # Si és True, afegeix també l'aresta inversa al graf.
-N_TOP_DIMS = 12         # Dimensions dominants indexades per vector (camí sense numpy).
-N_CANDIDATES = 400      # Candidats per node durant el preprocés (camí sense numpy).
+N_TOP_DIMS = 12         # Dimensions dominants indexades per vector.
+N_CANDIDATES = 400      # Candidats per node durant el preprocés.
 K_STORED = 18           # Veïns ordenats que es guarden per node (>= 10).
 PRECOMPUTED_TOPK = 10   # Mida del top-k precalculat per a la Fase 2.
 
@@ -176,7 +176,7 @@ class RecommenderSystem:
     def _dot_normalized(v1, v2) -> float:
         return sum(map(mul, v1, v2))
 
-   
+
     def _build_neighbors(self) -> None:
         if self._neighbors is not None:
             return
@@ -270,6 +270,7 @@ class RecommenderSystem:
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
 
+   
     def _best_bridge(self, start_idx: int, goal_idx: int):
         """Respaldo si el graf k-NN no connecta start_idx i goal_idx."""
         vecs = self._norm_img_vecs
