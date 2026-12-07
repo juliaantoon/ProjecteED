@@ -12,9 +12,7 @@ import uuid
 
 # Directori de la col·lecció d'imatges al Mac
 ROOT_DIR = (
-    "/Users/juliaantoncornejo/Desktop/UAB - Enginyeria de Dades "
-    "/2n/1r Semestre/Estructura de Dades/Projecte "
-    "/CodiProjED/DS_fall26-main/generated_images"
+    r"C:\Users\User\Documents\2ndades\1rsem\estructura de dades\images"
 )
 
 # Imatge per defecte
@@ -62,3 +60,9 @@ def get_canonical_pathfile(filename: str) -> str:
     file = os.path.relpath(file, ROOT_DIR)
     file = file.replace(os.sep, '/')
     return file
+def read_png_metadata(path):
+    """Retorna els camps de text d'un PNG (Prompt, Model, Seed, ...) com a diccionari."""
+    from PIL import Image
+    with Image.open(path) as img:
+        meta = getattr(img, "text", None) or img.info
+        return {str(k): str(v) for k, v in meta.items()}
