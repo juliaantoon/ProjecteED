@@ -27,7 +27,6 @@ Notes:
 - Només considereu arxius amb extensió .png (case-insensitive)
 - Heu de recórrer tots els subdirectoris recursivament
 """
-
 import os
 import cfg
 
@@ -37,64 +36,51 @@ class ImageFiles:
 
     def __init__(self):
         """Inicialitza les estructures per controlar els fitxers."""
-        self._files = set()
-        self._added = []
-        self._removed = []
-        self._path = None
+        self._files = set()  # Conjunt de rutes dels fitxers PNG trobats.
+        self._added = []  # Llista de fitxers afegits.
+        self._removed = []  # Llista de fitxers eliminats.
+        self._path = None  # Directori que es vol explorar.
 
     def reload_fs(self, path: str = None) -> None:
         """Actualitza el registre de fitxers PNG del sistema."""
-
-        # Determina el directori que s'ha de recórrer.
+        # Estableix el directori que s'ha d'explorar.
         if path is not None:
-            self._path = os.fspath(path)
+            self._path = path
         elif self._path is None:
             self._path = cfg.ROOT_DIR
 
-        base_dir = os.path.abspath(self._path)
+        base_dir = self._path
         new_files = set()
 
-        # Recorre tots els directoris i subdirectoris.
-        if os.path.isdir(base_dir):
-            for root, dirs, files in os.walk(base_dir):
-                for filename in files:
+        # Comprova si el directori existeix i recorre les seves subcarpetes.
+        if os.path.exists(base_dir):
+            for r, dirs, files in os.walk(base_dir):
+                for file in files:
+                    if file.lower().endswith(".png"):
+                        full_path = os.path.join(r, file)
 
-                    # Només considera fitxers PNG.
-                    if filename.lower().endswith(".png"):
-                        full_path = os.path.join(root, filename)
+                        # Obté la ruta absoluta i normalitza els separadors.
+                        rel_path = os.path.abspath(full_path)
+                        rel_path = rel_path.replace("\\", "/")
+                        new_files.add(rel_path)
 
-                        # Guarda la ruta relativa a ROOT_DIR.
-                        relative_path = os.path.relpath(
-                            full_path, base_dir
-                        )
-                        relative_path = relative_path.replace(
-                            os.sep, "/"
-                        )
-
-                        new_files.add(relative_path)
-
-        # Detecta els fitxers afegits i eliminats.
-        self._added = sorted(new_files - self._files)
-        self._removed = sorted(self._files - new_files)
-
+        # Compara els fitxers actuals amb els de l'última actualització.
+        self._added = sorted(list(new_files - self._files))
+        self._removed = sorted(list(self._files - new_files))
         self._files = new_files
 
     def files_added(self) -> list:
-        """Retorna els fitxers afegits en l'última actualització."""
+        """Retorna la llista de fitxers afegits en l'última actualització."""
         return list(self._added)
 
     def files_removed(self) -> list:
-        """Retorna els fitxers eliminats en l'última actualització."""
+        """Retorna la llista de fitxers eliminats en l'última actualització."""
         return list(self._removed)
 
     def __len__(self) -> int:
-        """Retorna el nombre total de fitxers PNG."""
+        """Retorna el nombre total de fitxers PNG registrats."""
         return len(self._files)
 
     def __str__(self) -> str:
-        """Retorna un resum de l'estat dels fitxers."""
-        return (
-            f"ImageFiles(afegits={len(self._added)}, "
-            f"eliminats={len(self._removed)}, "
-            f"total={len(self._files)})"
-        )
+        """Retorna un resum textual de l'estat dels fitxers."""
+        return f"ImageFiles(afegits={len(self._added)}, eliminats={len(self._removed)}, total={len(self._files)})"
