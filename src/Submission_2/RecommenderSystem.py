@@ -19,16 +19,16 @@ from collections import defaultdict
 
 
 # Parametros de configuracion
-K_GRAPH = 30
-COST_MODE = "squared"
+K_GRAPH = 18
+COST_MODE = "linear"
 HOP_COST = 0.65
-DUP_PENALTY = 0.0
+DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
-SYMMETRIC = False
+SYMMETRIC = True
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
-K_STORED = 30
+K_STORED = 18
 PRECOMPUTED_TOPK = 10
 
 
