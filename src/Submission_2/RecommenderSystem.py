@@ -18,9 +18,9 @@ from collections import defaultdict
 # Parametros de configuracion
 K_GRAPH = 18
 COST_MODE = "linear"
-HOP_COST = 0.50
+HOP_COST = 0.65
 DUP_PENALTY = 0.40
-LEN_PENALTY = 0.02
+LEN_PENALTY = 0.025
 SYMMETRIC = True
 
 N_TOP_DIMS = 12
@@ -316,72 +316,62 @@ class RecommenderSystem:
 
         return ""
 
-    def _beam_transition_path(self, start_idx, goal_idx, beam_width=24, max_hops=6):
-        adj_map = defaultdict(list)
-        for u, nbrs in enumerate(self._graph):
-            for v, w in nbrs:
-                adj_map[u].append((v, w))
+    def _shortest_path(self, start_idx, goal_idx):
+        INF = float("inf")
+        dist = {start_idx: 0.0}
+        prev = {}
+        pq = [(0.0, start_idx)]
+        graph = self._graph
+        words = self._words_cache
+        wlen = self._wlen
+        endpoint_words = words[start_idx] | words[goal_idx]
+        pen = {}
 
-        goal_vec = self._norm_img_vecs[goal_idx]
-        goal_words = self._words_cache[goal_idx]
-        start_words = self._words_cache[start_idx]
-        key_vocab = start_words | goal_words
-
-        beam = [(0.0, [start_idx], set(start_words & key_vocab))]
-        best_goal_path = None
-        best_goal_score = float("inf")
-
-        for _ in range(max_hops):
-            next_candidates = []
-            for score, path, covered_vocab in beam:
-                curr = path[-1]
-                if curr == goal_idx:
-                    if score < best_goal_score:
-                        best_goal_score = score
-                        best_goal_path = path
-                    continue
-
-                for nxt, edge_w in adj_map.get(curr, ()):
-                    if nxt in path:
-                        continue
-                    if nxt == goal_idx:
-                        final_score = score + edge_w
-                        if final_score < best_goal_score:
-                            best_goal_score = final_score
-                            best_goal_path = path + [goal_idx]
-                        continue
-
-                    nxt_words = self._words_cache[nxt]
-                    new_vocab = covered_vocab | (nxt_words & key_vocab)
-                    vocab_gain = len(new_vocab) - len(covered_vocab)
-                    goal_overlap = len(nxt_words & goal_words)
-
-                    goal_sim = 0.0
-                    nxt_vec = self._norm_img_vecs[nxt]
-                    if goal_vec is not None and nxt_vec is not None:
-                        goal_sim = self._dot_normalized(nxt_vec, goal_vec)
-
-                    step_cost = (
-                        edge_w
-                        + 0.12 * (1.0 - max(0.0, goal_sim))
-                        - 0.08 * vocab_gain
-                        - 0.04 * min(goal_overlap, 3)
-                        + self._wlen[nxt] * 0.015
-                    )
-                    next_candidates.append((score + max(0.05, step_cost), path + [nxt], new_vocab))
-
-            if not next_candidates:
+        while pq:
+            d, u = heapq.heappop(pq)
+            if u == goal_idx:
                 break
+            if d > dist.get(u, INF):
+                continue
 
-            next_candidates.sort(key=lambda item: item[0])
-            beam = next_candidates[:beam_width]
+            for v, w in graph[u]:
+                if v == goal_idx:
+                    nd = d + w
+                else:
+                    p = pen.get(v)
+                    if p is None:
+                        p = len(words[v] & endpoint_words) - DUP_PENALTY + wlen[v] * LEN_PENALTY
+                        pen[v] = p
+                    nd = d + w + p
 
-        for score, path, _ in beam:
-            if path[-1] == goal_idx and score < best_goal_score:
-                best_goal_score = score
-                best_goal_path = path
+                if nd < dist.get(v, INF):
+                    dist[v] = nd
+                    prev[v] = u
+                    heapq.heappush(pq, (nd, v))
 
-        return best_goal_path
+        if goal_idx not in dist:
+            return None
+
+        path = [goal_idx]
+        while path[-1] != start_idx:
+            path.append(prev[path[-1]])
+        path.reverse()
+        return path
+
+    def _two_hop_path(self, a, b):
+        ga = dict(self._graph[a])
+        gb = dict(self._graph[b])
+        ends = self._words_cache[a] | self._words_cache[b]
+        best = None
+        for m, wa in ga.items():
+            wb = gb.get(m)
+            if wb is None or m == a or m == b:
+                continue
+            p = len(self._words_cache[m] & ends) - DUP_PENALTY + self._wlen[m] * LEN_PENALTY
+            c = wa + wb + p
+            if best is None or c < best[0]:
+                best = (c, m)
+        return [a, best[1], b] if best else None
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
@@ -397,7 +387,7 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        path_indices = self._beam_transition_path(start_idx, goal_idx)
+        path_indices = self._two_hop_path(start_idx, goal_idx) or self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
@@ -405,7 +395,6 @@ class RecommenderSystem:
         for idx in path_indices:
             prompt = self._prompts_cache[idx]
             if prompt and prompt != "None":
-                if not prompts or prompts[-1] != prompt:
-                    prompts.append(prompt)
+                prompts.append(prompt)
 
         return prompts
