@@ -1,31 +1,32 @@
 # -*- coding: utf-8 -*-
 """
-scoring.py : turns the raw results recorded by runner.py into points.
+RecommenderSystem.py
 
-Used by harness.py on Gradescope (with the full answers) and by
-autograder_student.py (with the sample answers), so both score the same way.
+Sistema de recomendacion de imagenes para las fases 2 y 3.
+Utiliza embeddings CLIP para encontrar imagenes similares
+y generar caminos de transicion.
 
-Formulas are the ones published in the project guide (sections 5.2-5.4):
-  Phase 1 (20) = 20 * max(0, (20 - min(t, 20)) / 20)
-  Phase 2 (40) = min(40, 15 * max(0, (120 - min(T, 120)) / 120) + 25 * precision)
-  Phase 3 (40) = min(40, 10 * max(0, (300 - min(T, 300)) / 300) + 30 * quality)
-Two safeguards on top of the published formulas (both keep a perfect solution's
-score unchanged):
-  - Phase 1: any wrong or failing search gives 0 points (the x100 time penalty
-    alone still leaves points when wrong answers come back instantly).
-  - Phases 2-3: speed points only count when the phase ran to the end without
-    errors, and are multiplied by the accuracy (precision / quality), so fast
-    wrong answers earn nothing. Set SPEED_TIMES_ACCURACY = False to drop this.
+Fase 2: find_similar_images()
+Fase 3: find_transition_prompts()
 """
-
+import json
+import math
 import re
+import heapq
+from collections import defaultdict
 
-PHASE1_MAX, PHASE2_MAX, PHASE3_MAX = 20.0, 40.0, 40.0
-P1_TIME_LIMIT = 20.0      # seconds for full Phase 1 points
-P1_PENALTY = 100.0        # time multiplier when a search is wrong
-P2_TIME_LIMIT = 120.0     # seconds for the 1,000 queries
-P3_TIME_LIMIT = 300.0     # seconds for the transitions
-SPEED_TIMES_ACCURACY = True
+# Parametros de configuracion
+K_GRAPH = 18
+COST_MODE = "linear"
+HOP_COST = 0.68
+DUP_PENALTY = 0.45
+LEN_PENALTY = 0.025
+SYMMETRIC = True
+
+N_TOP_DIMS = 12
+N_CANDIDATES = 400
+K_STORED = 18
+PRECOMPUTED_TOPK = 10
 
 STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
@@ -35,153 +36,363 @@ STOP_WORDS = {
     'than', 'no', 'not', 'only', 'own', 'such', 'too', 'very', 'just'
 }
 
-
-def _time_points(max_pts, t, limit):
-    return max_pts * max(0.0, (limit - min(t, limit)) / limit)
+_WORD_RE = re.compile(r'\b[a-z]+\b')
 
 
-# ---------------------------------------------------------------- Phase 1
-def score_phase1(raw, expected, time_scale=1.0):
-    """raw: runner's phase1 dict. expected: {word: [file stems] or count}.
-    time_scale: multiply the measured time (the student copy runs fewer queries)."""
-    if not raw or not raw.get("ran"):
-        return 0.0, ["No s'ha executat: " + (raw or {}).get("error", "no s'ha completat (vegeu el missatge general)")], None
-    lines, wrong = [], 0
-    for item in raw.get("queries", []):
-        w = item.get("word")
-        exp = expected.get(w)
-        if exp is None:
-            continue
-        exp_count = exp if isinstance(exp, int) else len(exp)
-        if item.get("error"):
-            wrong += 1
-            lines.append("  '{}': ERROR ({})".format(w, item["error"]))
-            continue
-        count = item.get("count")
-        problem = None
-        if count != exp_count:
-            problem = "{} resultats, se n'esperaven {}".format(count, exp_count)
-        elif item.get("duplicates"):
-            problem = "resultats repetits"
-        elif not isinstance(exp, int) and item.get("stems") is not None:
-            if sorted(item["stems"]) != exp:
-                problem = "el nombre és correcte però no són les imatges esperades"
-        if problem:
-            wrong += 1
-            lines.append("  '{}': {}".format(w, problem))
-    asked = len(raw.get("queries", []))
-    if asked < len(raw.get("words", [])):
-        wrong += 1
-        lines.append("  Només s'han executat {} de {} cerques (temps esgotat?)".format(
-            asked, len(raw.get("words", []))))
-    t = float(raw.get("search_time", 0.0)) * time_scale
-    pts = 0.0 if wrong else _time_points(PHASE1_MAX, t, P1_TIME_LIMIT)
-    head = ["Cerques: {}  ·  Temps de cerca: {:.3f} s".format(asked, t),
-            "Resultats correctes: {}".format("SÍ" if not wrong else
-                                             "NO ({} incorrectes) -> 0 punts a la Fase 1".format(wrong))]
-    return round(pts, 2), head + lines[:30], (not wrong)
+class Gallery:
+    """Clase para devolver los resultados de busqueda."""
+
+    def __init__(self, images=None):
+        self.images = list(images) if images is not None else []
+
+    def __len__(self):
+        return len(self.images)
+
+    def __str__(self):
+        return f"Gallery(imatges={len(self.images)})"
 
 
-# ---------------------------------------------------------------- Phase 2
-def score_phase2(raw, answers, time_scale=1.0):
-    """answers: {"queries": [...], "ground_truth": {q: [top-100]}, "k": 10, "gt_k": 100}."""
-    queries = answers["queries"]
-    k, gt_k = answers.get("k", 10), answers.get("gt_k", 100)
-    if not raw or not raw.get("ran"):
-        return 0.0, 0.0, ["No s'ha executat: " + (raw or {}).get("error", "no s'ha completat (vegeu el missatge general)")]
-    got = {r["query"]: r for r in raw.get("results", []) if isinstance(r, dict) and "query" in r}
-    total, answered, errors, short = 0.0, 0, 0, 0
-    first_error = None
-    for q in queries:
-        r = got.get(q)
-        if r is None:
-            continue
-        if r.get("error"):
-            errors += 1
-            first_error = first_error or r["error"]
-            continue
-        ids = [str(x) for x in (r.get("ids") or [])][:k]
-        answered += 1
-        if len(ids) < k:
-            short += 1
-        gt = set(answers["ground_truth"][q][:gt_k])
-        total += len(set(ids) & gt) / float(k)
-    precision = total / len(queries) if queries else 0.0
-    t = float(raw.get("query_time", 0.0)) * time_scale
-    complete = (answered == len(queries) and not raw.get("timeout") and not errors)
-    speed = _time_points(15.0, t, P2_TIME_LIMIT) if complete else 0.0
-    if SPEED_TIMES_ACCURACY:
-        speed *= precision
-    pts = min(PHASE2_MAX, speed + 25.0 * precision)
-    lines = ["Preprocessament: {:.1f} s (no puntua)".format(raw.get("preprocess_time", 0.0)),
-             "Consultes respostes: {} de {}".format(answered, len(queries)),
-             "Temps de les consultes: {:.3f} s ({:.4f} s/consulta)".format(
-                 t, float(raw.get("query_time", 0.0)) / max(1, answered)),
-             "Precisió (top-{} dins el top-{} real): {:.1%}".format(k, gt_k, precision),
-             "Punts: velocitat {:.1f}/15 + precisió {:.1f}/25".format(speed, 25.0 * precision)]
-    if not complete:
-        lines.append("Sense punts de velocitat: la fase no s'ha completat sense errors.")
-    if errors:
-        lines.append("Consultes amb error: {}. Primer error:\n{}".format(errors, first_error))
-    if short:
-        lines.append("Consultes amb menys de {} resultats: {}".format(k, short))
-    return round(pts, 2), precision, lines
+class RecommenderSystem:
 
+    def __init__(self, vectors_path: str, image_data=None, image_id=None):
+        self.vectors_path = vectors_path
+        self.image_data = image_data
+        self.image_id = image_id
 
-# ---------------------------------------------------------------- Phase 3
-def word_counts(prompts):
-    counts = {}
-    for p in prompts:
-        if not isinstance(p, str):
-            continue
-        for w in re.findall(r'\b[a-z]+\b', p.lower()):
-            if w not in STOP_WORDS:
-                counts[w] = counts.get(w, 0) + 1
-    return counts
+        with open(vectors_path, "r", encoding="utf-8") as f:
+            raw_data = json.load(f)
 
+        self.vectors = raw_data["vectors"] if "vectors" in raw_data else raw_data
 
-def transition_quality(student_prompts, gt_word_dict):
-    """Share of the answer's words whose count the student matches exactly."""
-    if not student_prompts or not gt_word_dict:
+        self._keys = []
+        self._key_to_idx = {}
+        self._uuid_to_idx = {}
+        self._idx_to_uuid = {}
+        self._norm_img_vecs = []
+        self._prompts_cache = []
+        self._words_cache = []
+        self._wlen = []
+        self._dim_buckets = defaultdict(list)
+        self._graph = None
+        self._neighbors = None
+        self._topk = {}
+        self._preprocessed = False
+
+    @staticmethod
+    def _extract_words(text: str) -> set:
+        if not text or text == "None":
+            return set()
+        return {w for w in _WORD_RE.findall(text.lower()) if w not in STOP_WORDS}
+
+    def _register_id_mappings(self):
+        if self.image_id is None:
+            return
+        file_to_uuid = getattr(self.image_id, "_file_to_uuid", {})
+        for file_path, uid in file_to_uuid.items():
+            base_name = file_path.replace("\\", "/").split("/")[-1]
+            stem = base_name[:-4] if base_name.lower().endswith(".png") else base_name
+            idx = self._key_to_idx.get(stem)
+            if idx is not None:
+                uid_str = str(uid)
+                self._uuid_to_idx[uid_str] = idx
+                self._idx_to_uuid[idx] = uid_str
+
+    def _resolve_to_idx(self, identifier: str):
+        if identifier is None:
+            return None
+        s = str(identifier)
+        idx = self._key_to_idx.get(s)
+        if idx is not None:
+            return idx
+        idx = self._uuid_to_idx.get(s)
+        if idx is not None:
+            return idx
+        if s.lower().endswith(".png"):
+            return self._key_to_idx.get(s[:-4])
+        return None
+
+    def preprocess(self):
+        if self._preprocessed:
+            return
+
+        self._keys = list(self.vectors.keys())
+        self._key_to_idx = {k: i for i, k in enumerate(self._keys)}
+        self._register_id_mappings()
+
+        n = len(self._keys)
+        if n == 0:
+            self._preprocessed = True
+            return
+
+        self._norm_img_vecs = [None] * n
+        self._prompts_cache = [""] * n
+        self._words_cache = [frozenset() for _ in range(n)]
+        self._dim_buckets.clear()
+
+        for i, key in enumerate(self._keys):
+            prompt_str = self._get_prompt_by_idx(i)
+            self._prompts_cache[i] = prompt_str
+            self._words_cache[i] = frozenset(self._extract_words(prompt_str))
+
+            raw_vec = self.vectors[key].get("image_embedding")
+            if not raw_vec:
+                continue
+
+            norm = math.sqrt(sum(x * x for x in raw_vec))
+            if norm > 0.0:
+                inv_norm = 1.0 / norm
+                norm_vec = tuple(x * inv_norm for x in raw_vec)
+            else:
+                norm_vec = tuple(0.0 for _ in raw_vec)
+
+            self._norm_img_vecs[i] = norm_vec
+
+            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(norm_vec)), key=lambda d: abs(norm_vec[d]))
+            for d in top_dims:
+                sign = 1 if norm_vec[d] >= 0.0 else -1
+                self._dim_buckets[(d, sign)].append(i)
+
+        self._wlen = [len(w) for w in self._words_cache]
+        self._build_neighbors()
+        self._build_similarity_graph()
+        self._preprocessed = True
+
+    @staticmethod
+    def cosine_similarity(vec_a, vec_b):
+        if not vec_a or not vec_b:
+            return 0.0
+        dot = sum(a * b for a, b in zip(vec_a, vec_b))
+        norm_a = math.sqrt(sum(a * a for a in vec_a))
+        norm_b = math.sqrt(sum(b * b for b in vec_b))
+        if norm_a and norm_b:
+            return dot / (norm_a * norm_b)
         return 0.0
-    mine = word_counts(student_prompts)
-    hits = sum(1 for w, c in gt_word_dict.items() if mine.get(w, 0) == c)
-    return hits / float(len(gt_word_dict))
 
+    @staticmethod
+    def _dot_normalized(v1, v2):
+        return sum(a * b for a, b in zip(v1, v2))
 
-def score_phase3(raw, answers, time_scale=1.0):
-    trans = answers["transitions"]
-    if not raw or not raw.get("ran"):
-        return 0.0, 0.0, ["No s'ha executat: " + (raw or {}).get("error", "no s'ha completat (vegeu el missatge general)")]
-    got = {(r.get("uuid_1"), r.get("uuid_2")): r for r in raw.get("results", []) if isinstance(r, dict)}
-    total, ok, lines = 0.0, 0, []
-    for i, tr in enumerate(trans, 1):
-        r = got.get((tr["uuid_1"], tr["uuid_2"]))
-        if r is None:
-            lines.append("  [{}] no executada".format(i))
-            continue
-        if r.get("error"):
-            lines.append("  [{}] ERROR: {}".format(i, r["error"]))
-            continue
-        prompts = r.get("prompts") or []
-        if not prompts:
-            lines.append("  [{}] llista buida".format(i))
-            continue
-        q = transition_quality(prompts, tr["word_dict"])
-        total += q
-        ok += 1
-        lines.append("  [{}] {} passos · {:.2f} s".format(i, len(prompts), r.get("time", 0.0)))
-    quality = total / len(trans) if trans else 0.0
-    t = float(raw.get("time", 0.0)) * time_scale
-    complete = (ok == len(trans) and not raw.get("timeout"))
-    bonus = _time_points(10.0, t, P3_TIME_LIMIT) if complete else 0.0
-    if SPEED_TIMES_ACCURACY:
-        bonus *= quality
-    pts = min(PHASE3_MAX, bonus + 30.0 * quality)
-    head = ["Transicions correctes: {} de {}".format(ok, len(trans)),
-            "Temps: {:.3f} s".format(t),
-            "Qualitat mitjana: {:.1%}".format(quality),
-            "Punts: temps {:.1f}/10 + qualitat {:.1f}/30".format(bonus, 30.0 * quality)]
-    if not complete:
-        head.append("Sense punts de temps: la fase no s'ha completat sense errors.")
-    return round(pts, 2), quality, head + lines
+    def _build_neighbors(self):
+        if self._neighbors is not None:
+            return
+
+        n = len(self._keys)
+        self._neighbors = [[] for _ in range(n)]
+        self._topk = {}
+        vecs = self._norm_img_vecs
+        k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
+
+        for i in range(n):
+            v_i = vecs[i]
+            if v_i is None:
+                continue
+
+            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(v_i)), key=lambda d: abs(v_i[d]))
+            cand_counts = defaultdict(int)
+            for d in top_dims:
+                sign = 1 if v_i[d] >= 0.0 else -1
+                for c in self._dim_buckets.get((d, sign), ()):
+                    if c != i:
+                        cand_counts[c] += 1
+
+            if len(cand_counts) >= k_store:
+                candidates = heapq.nlargest(N_CANDIDATES, cand_counts.keys(), key=lambda c: cand_counts[c])
+            else:
+                candidates = [j for j in range(n) if j != i]
+
+            nbrs = heapq.nlargest(
+                k_store,
+                ((self._dot_normalized(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
+                key=lambda x: x[0]
+            )
+            self._neighbors[i] = nbrs
+            self._topk[i] = [c for _, c in nbrs[:PRECOMPUTED_TOPK]]
+
+    def _ids_from_indexes(self, idx_list, use_image_id_format):
+        result_ids = []
+        for idx in idx_list:
+            if use_image_id_format and idx in self._idx_to_uuid:
+                result_ids.append(self._idx_to_uuid[idx])
+            else:
+                result_ids.append(self._keys[idx])
+        return result_ids
+
+    def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
+        if not self._preprocessed:
+            self.preprocess()
+
+        gallery = Gallery()
+        q_idx = self._resolve_to_idx(query_uuid)
+        if q_idx is None or k <= 0:
+            return gallery
+
+        q_vec = self._norm_img_vecs[q_idx]
+        if q_vec is None:
+            return gallery
+
+        use_image_id_format = (
+            str(query_uuid) in self._uuid_to_idx
+            and str(query_uuid) not in self._key_to_idx
+        )
+
+        pre = self._topk.get(q_idx)
+        if pre is not None and k <= len(pre):
+            gallery.images = self._ids_from_indexes(pre[:k], use_image_id_format)
+            return gallery
+
+        top_q_dims = heapq.nlargest(14, range(len(q_vec)), key=lambda d: abs(q_vec[d]))
+        candidate_counts = defaultdict(int)
+        for d in top_q_dims:
+            sign = 1 if q_vec[d] >= 0.0 else -1
+            for cand_idx in self._dim_buckets.get((d, sign), ()):
+                if cand_idx != q_idx:
+                    candidate_counts[cand_idx] += 1
+
+        if len(candidate_counts) >= k:
+            candidates = heapq.nlargest(450, candidate_counts.keys(), key=lambda idx: candidate_counts[idx])
+        else:
+            candidates = [i for i in range(len(self._keys)) if i != q_idx]
+
+        vecs = self._norm_img_vecs
+        scored = [(self._dot_normalized(q_vec, vecs[c_idx]), c_idx) for c_idx in candidates if vecs[c_idx] is not None]
+        top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
+        gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
+        return gallery
+
+    @staticmethod
+    def _edge_cost(sim: float):
+        if COST_MODE == "hops":
+            return 1.0
+        if COST_MODE == "squared":
+            return (1.0 - sim) ** 2 + 1e-4
+        if COST_MODE == "angular":
+            return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
+        if COST_MODE == "inverse":
+            return 1.0 / max(sim, 1e-6)
+        return max(0.0, 1.0 - sim) + HOP_COST
+
+    def _build_similarity_graph(self):
+        if self._graph is not None:
+            return
+
+        n = len(self._keys)
+        edges = [dict() for _ in range(n)]
+        prompts = self._prompts_cache
+
+        for i in range(n):
+            valid_nbrs = [(sim, j) for sim, j in self._neighbors[i] if sim > 0.0 and prompts[j]]
+            for sim, j in valid_nbrs[:K_GRAPH]:
+                cost = self._edge_cost(sim)
+                if j not in edges[i] or cost < edges[i][j]:
+                    edges[i][j] = cost
+                if SYMMETRIC:
+                    if i not in edges[j] or cost < edges[j][i]:
+                        edges[j][i] = cost
+
+        self._graph = [list(e.items()) for e in edges]
+
+    def _get_prompt_by_idx(self, idx: int) -> str:
+        if self.image_data is None:
+            return ""
+
+        mapped_uuid = self._idx_to_uuid.get(idx)
+        if mapped_uuid:
+            p = self.image_data.get_prompt(mapped_uuid)
+            if p is not None and p != "None":
+                return p
+
+        key = self._keys[idx]
+        p = self.image_data.get_prompt(key)
+        if p is not None and p != "None":
+            return p
+
+        if self.image_id is not None:
+            for fname in (f"{key}.png", key):
+                uid = self.image_id.get_uuid(fname)
+                if uid:
+                    p = self.image_data.get_prompt(uid)
+                    if p is not None and p != "None":
+                        return p
+
+        return ""
+
+    def _jaccard_step(self, w_a, w_b):
+        if not w_a or not w_b:
+            return 0.0
+        inter = len(w_a & w_b)
+        if inter == 0:
+            return 0.0
+        return inter / len(w_a | w_b)
+
+    def _shortest_path(self, start_idx, goal_idx):
+        INF = float("inf")
+        dist = {start_idx: 0.0}
+        prev = {}
+        pq = [(0.0, start_idx)]
+        graph = self._graph
+        words = self._words_cache
+        wlen = self._wlen
+        goal_words = words[goal_idx]
+
+        while pq:
+            d, u = heapq.heappop(pq)
+            if u == goal_idx:
+                break
+            if d > dist.get(u, INF):
+                continue
+
+            u_words = words[u]
+            for v, w in graph[u]:
+                if v == start_idx:
+                    continue
+                if v == goal_idx:
+                    nd = d + w
+                else:
+                    v_words = words[v]
+                    step_jacc = self._jaccard_step(u_words, v_words)
+                    goal_jacc = self._jaccard_step(v_words, goal_words)
+                    grad_bonus = 0.08 * step_jacc + 0.12 * goal_jacc
+                    len_pen = wlen[v] * LEN_PENALTY
+                    dup_pen = DUP_PENALTY if v_words == u_words else 0.0
+                    nd = d + max(0.05, w - grad_bonus + len_pen + dup_pen)
+
+                if nd < dist.get(v, INF):
+                    dist[v] = nd
+                    prev[v] = u
+                    heapq.heappush(pq, (nd, v))
+
+        if goal_idx not in dist:
+            return None
+
+        path = [goal_idx]
+        while path[-1] != start_idx:
+            path.append(prev[path[-1]])
+        path.reverse()
+        return path
+
+    def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
+        if not self._preprocessed:
+            self.preprocess()
+
+        start_idx = self._resolve_to_idx(uuid_1)
+        goal_idx = self._resolve_to_idx(uuid_2)
+
+        if start_idx is None or goal_idx is None:
+            return []
+
+        if start_idx == goal_idx:
+            p = self._prompts_cache[start_idx]
+            return [p] if p else []
+
+        path_indices = self._shortest_path(start_idx, goal_idx)
+        if path_indices is None:
+            path_indices = [start_idx, goal_idx]
+
+        prompts = []
+        for idx in path_indices:
+            prompt = self._prompts_cache[idx]
+            if prompt and prompt != "None":
+                if not prompts or prompts[-1] != prompt:
+                    prompts.append(prompt)
+
+        return prompts
