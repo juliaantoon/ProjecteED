@@ -20,14 +20,10 @@ from collections import deque
 import heapq
 import json
 import math
+from operator import mul
 import re
 
 from Gallery import Gallery
-
-try:
-    import numpy as np
-except ImportError:
-    np = None
 
 
 _STOPWORDS = {
@@ -75,10 +71,6 @@ class RecommenderSystem:
         self._attempted_metadata_load = set()
         self._preprocessed = False
 
-        self._np_img_matrix = None
-        self._np_img_uuids = []
-        self._np_uuid_to_row = {}
-
         if vectors_path:
             with open(vectors_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -124,7 +116,7 @@ class RecommenderSystem:
     def _normalize_vector(vec):
         if not vec:
             return None
-        norm_sq = sum(x * x for x in vec)
+        norm_sq = sum(map(mul, vec, vec))
         if norm_sq <= 0.0:
             return None
         inv_norm = 1.0 / math.sqrt(norm_sq)
@@ -132,7 +124,7 @@ class RecommenderSystem:
 
     @staticmethod
     def _dot(vec_a, vec_b):
-        return sum(a * b for a, b in zip(vec_a, vec_b))
+        return sum(map(mul, vec_a, vec_b))
 
     def preprocess(self):
         """
@@ -167,18 +159,6 @@ class RecommenderSystem:
             if prompt:
                 self._prompt_tokens[uuid] = self._extract_keywords(prompt)
 
-        if np is not None and self._norm_img_vecs:
-            self._np_img_uuids = list(self._norm_img_vecs.keys())
-            self._np_uuid_to_row = {u: idx for idx, u in enumerate(self._np_img_uuids)}
-            self._np_img_matrix = np.asarray(
-                [self._norm_img_vecs[u] for u in self._np_img_uuids],
-                dtype=np.float32,
-            )
-        else:
-            self._np_img_matrix = None
-            self._np_img_uuids = []
-            self._np_uuid_to_row = {}
-
         self._preprocessed = True
 
     @staticmethod
@@ -208,11 +188,14 @@ class RecommenderSystem:
         if not vec_a or not vec_b:
             return 0.0
 
-        dot = sum(a * b for a, b in zip(vec_a, vec_b))
-        norm_a = sum(a * a for a in vec_a) ** 0.5
-        norm_b = sum(b * b for b in vec_b) ** 0.5
+        dot = sum(map(mul, vec_a, vec_b))
+        norm_a_sq = sum(map(mul, vec_a, vec_a))
+        norm_b_sq = sum(map(mul, vec_b, vec_b))
 
-        return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
+        if norm_a_sq <= 0.0 or norm_b_sq <= 0.0:
+            return 0.0
+
+        return dot / math.sqrt(norm_a_sq * norm_b_sq)
 
     def _get_image_vector(self, uuid: str, normalized: bool = False):
         if normalized and uuid in self._norm_img_vecs:
@@ -311,46 +294,29 @@ class RecommenderSystem:
             gallery.images = []
             return gallery
 
-        if (
-            self._preprocessed
-            and self._np_img_matrix is not None
-            and resolved_uuid in self._np_uuid_to_row
-        ):
-            q_idx = self._np_uuid_to_row[resolved_uuid]
-            q_vec = self._np_img_matrix[q_idx]
-            sims = self._np_img_matrix @ q_vec
-            sims[q_idx] = -2.0
-
-            n_items = len(sims)
-            if k >= n_items:
-                order = np.argsort(-sims)
-            else:
-                top_unsorted = np.argpartition(-sims, k)[:k]
-                order = top_unsorted[np.argsort(-sims[top_unsorted])]
-
-            gallery.images = [self._np_img_uuids[int(i)] for i in order]
-            return gallery
-
         query_vec = self._get_image_vector(resolved_uuid, normalized=self._preprocessed)
         if query_vec is None:
             gallery.images = []
             return gallery
 
+        dot = self._dot
         if self._preprocessed:
             scored = [
-                (self._dot(query_vec, cand_vec), cand_uuid)
+                (dot(query_vec, cand_vec), cand_uuid)
                 for cand_uuid, cand_vec in self._norm_img_vecs.items()
                 if cand_uuid != resolved_uuid
             ]
         else:
+            cos_sim = self.cosine_similarity
+            extract_img = self._extract_img_vec
             scored = []
             for cand_uuid, entry in self.vectors.items():
                 if cand_uuid == resolved_uuid:
                     continue
-                cand_vec = self._extract_img_vec(entry)
+                cand_vec = extract_img(entry)
                 if not cand_vec:
                     continue
-                scored.append((self.cosine_similarity(query_vec, cand_vec), cand_uuid))
+                scored.append((cos_sim(query_vec, cand_vec), cand_uuid))
 
         top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
         gallery.images = [uuid for _, uuid in top_k]
@@ -479,7 +445,7 @@ class RecommenderSystem:
                             ranked_kw_candidates.append((overlap, u))
                 ranked_kw_candidates.sort(key=lambda item: item[0], reverse=True)
 
-            keyword_candidates = [u for _, u in ranked_kw_candidates[:60]]
+            keyword_candidates = [u for _, u in ranked_kw_candidates[:50]]
             candidates = list({u1, u2} | neighbors_1 | neighbors_2 | set(keyword_candidates))
 
             sim_cache = {}
