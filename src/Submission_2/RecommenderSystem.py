@@ -26,7 +26,7 @@ from Gallery import Gallery
 
 try:
     import numpy as np
-except ImportError:  # Fallback si numpy no está instalado en el entorno de evaluación
+except ImportError:
     np = None
 
 
@@ -72,9 +72,9 @@ class RecommenderSystem:
         self._norm_img_vecs = {}
         self._norm_txt_vecs = {}
         self._prompt_tokens = {}
+        self._attempted_metadata_load = set()
         self._preprocessed = False
 
-        # Matrices aceleradas con NumPy (si está disponible)
         self._np_img_matrix = None
         self._np_img_uuids = []
         self._np_uuid_to_row = {}
@@ -147,6 +147,7 @@ class RecommenderSystem:
         self._norm_img_vecs = {}
         self._norm_txt_vecs = {}
         self._prompt_tokens = {}
+        self._attempted_metadata_load = set()
 
         for uuid, entry in self.vectors.items():
             if not isinstance(entry, dict):
@@ -251,20 +252,25 @@ class RecommenderSystem:
             get_prompt_fn = getattr(self.image_data, "get_prompt", None)
             if callable(get_prompt_fn):
                 prompt = get_prompt_fn(resolved)
-                if prompt is None and hasattr(self.image_data, "load_metadata"):
+                if (
+                    prompt is None
+                    and resolved not in self._attempted_metadata_load
+                    and hasattr(self.image_data, "load_metadata")
+                ):
+                    self._attempted_metadata_load.add(resolved)
                     try:
                         self.image_data.load_metadata(resolved)
                         prompt = get_prompt_fn(resolved)
                     except Exception:
                         prompt = None
-                if prompt and str(prompt) != "None":
-                    return str(prompt)
+                if prompt and str(prompt).strip() and str(prompt) != "None":
+                    return str(prompt).strip()
         entry = self.vectors.get(resolved)
         if isinstance(entry, dict):
             for key in ("prompt", "text", "caption"):
                 val = entry.get(key)
-                if val and str(val) != "None":
-                    return str(val)
+                if val and str(val).strip() and str(val) != "None":
+                    return str(val).strip()
         return ""
 
     @staticmethod
@@ -424,113 +430,143 @@ class RecommenderSystem:
 - Path quality: Should gradually transition from uuid_1 to uuid_2
 - Path length: Shorter paths are faster but may skip important intermediates
         """
-        u1 = self._resolve_uuid(uuid_1)
-        u2 = self._resolve_uuid(uuid_2)
+        try:
+            u1 = self._resolve_uuid(uuid_1)
+            u2 = self._resolve_uuid(uuid_2)
 
-        if u1 not in self.vectors or u2 not in self.vectors:
-            return []
+            if not u1 or not u2:
+                return []
 
-        if (
-            self._get_image_vector(u1, normalized=self._preprocessed) is None
-            or self._get_image_vector(u2, normalized=self._preprocessed) is None
-        ):
-            return []
+            if u1 == u2:
+                p = self._get_prompt(u1)
+                return [p] if p else []
 
-        if u1 == u2:
-            p = self._get_prompt(u1)
-            return [p] if p else []
+            prompt_1 = self._get_prompt(u1)
+            prompt_2 = self._get_prompt(u2)
 
-        prompt_1 = self._get_prompt(u1)
-        prompt_2 = self._get_prompt(u2)
-        kw_1 = self._prompt_tokens.get(u1) or self._extract_keywords(prompt_1)
-        kw_2 = self._prompt_tokens.get(u2) or self._extract_keywords(prompt_2)
-        target_keywords = kw_1 | kw_2
+            if u1 not in self.vectors or u2 not in self.vectors:
+                fallback = []
+                if prompt_1:
+                    fallback.append(prompt_1)
+                if prompt_2 and prompt_2 != prompt_1:
+                    fallback.append(prompt_2)
+                return fallback
 
-        neighbors_1 = set(self.find_similar_images(u1, k=25).images)
-        neighbors_2 = set(self.find_similar_images(u2, k=25).images)
+            if (
+                self._get_image_vector(u1, normalized=self._preprocessed) is None
+                or self._get_image_vector(u2, normalized=self._preprocessed) is None
+            ):
+                fallback = []
+                if prompt_1:
+                    fallback.append(prompt_1)
+                if prompt_2 and prompt_2 != prompt_1:
+                    fallback.append(prompt_2)
+                return fallback
 
-        ranked_kw_candidates = []
-        if target_keywords and self._prompt_tokens:
-            for u, tokens in self._prompt_tokens.items():
-                if u != u1 and u != u2:
-                    overlap = len(tokens & target_keywords)
-                    if overlap > 0:
-                        ranked_kw_candidates.append((overlap, u))
-            ranked_kw_candidates.sort(key=lambda item: item[0], reverse=True)
+            kw_1 = self._prompt_tokens.get(u1) or self._extract_keywords(prompt_1)
+            kw_2 = self._prompt_tokens.get(u2) or self._extract_keywords(prompt_2)
+            target_keywords = kw_1 | kw_2
 
-        keyword_candidates = [u for _, u in ranked_kw_candidates[:60]]
-        candidates = list({u1, u2} | neighbors_1 | neighbors_2 | set(keyword_candidates))
+            neighbors_1 = set(self.find_similar_images(u1, k=25).images)
+            neighbors_2 = set(self.find_similar_images(u2, k=25).images)
 
-        sim_cache = {}
+            ranked_kw_candidates = []
+            if target_keywords and self._prompt_tokens:
+                for u, tokens in self._prompt_tokens.items():
+                    if u != u1 and u != u2:
+                        overlap = len(tokens & target_keywords)
+                        if overlap > 0:
+                            ranked_kw_candidates.append((overlap, u))
+                ranked_kw_candidates.sort(key=lambda item: item[0], reverse=True)
 
-        def get_sim(a: str, b: str) -> float:
-            key = (a, b) if a <= b else (b, a)
-            if key not in sim_cache:
-                sim_cache[key] = self._pair_similarity(a, b)
-            return sim_cache[key]
+            keyword_candidates = [u for _, u in ranked_kw_candidates[:60]]
+            candidates = list({u1, u2} | neighbors_1 | neighbors_2 | set(keyword_candidates))
 
-        adj = {u: [] for u in candidates}
-        m_neighbors = 10
+            sim_cache = {}
 
-        for i, u in enumerate(candidates):
-            sims = []
-            for j, v in enumerate(candidates):
-                if i == j:
-                    continue
-                sims.append((get_sim(u, v), v))
-            sims.sort(key=lambda x: x[0], reverse=True)
-            for s, v in sims[:m_neighbors]:
-                cost = max(0.01, 1.0 - s)
-                adj[u].append((v, cost))
+            def get_sim(a: str, b: str) -> float:
+                key = (a, b) if a <= b else (b, a)
+                if key not in sim_cache:
+                    sim_cache[key] = self._pair_similarity(a, b)
+                return sim_cache[key]
 
-        if all(v != u2 for v, _ in adj[u1]):
-            direct_sim = get_sim(u1, u2)
-            adj[u1].append((u2, max(0.01, 1.0 - direct_sim)))
+            adj = {u: [] for u in candidates}
+            m_neighbors = 10
 
-        dist = {u1: 0.0}
-        parent = {}
-        pq = [(0.0, u1)]
+            for i, u in enumerate(candidates):
+                sims = []
+                for j, v in enumerate(candidates):
+                    if i == j:
+                        continue
+                    sims.append((get_sim(u, v), v))
+                sims.sort(key=lambda x: x[0], reverse=True)
+                for s, v in sims[:m_neighbors]:
+                    cost = max(0.01, 1.0 - s)
+                    adj[u].append((v, cost))
 
-        while pq:
-            d, curr = heapq.heappop(pq)
-            if curr == u2:
-                break
-            if d > dist.get(curr, float("inf")):
-                continue
-            for nxt, w in adj.get(curr, ()):
-                nd = d + w
-                if nd < dist.get(nxt, float("inf")):
-                    dist[nxt] = nd
-                    parent[nxt] = curr
-                    heapq.heappush(pq, (nd, nxt))
+            if all(v != u2 for v, _ in adj[u1]):
+                direct_sim = get_sim(u1, u2)
+                adj[u1].append((u2, max(0.01, 1.0 - direct_sim)))
 
-        path = []
-        if u2 in dist:
-            curr = u2
-            while curr in parent:
-                path.append(curr)
-                curr = parent[curr]
-            path.append(u1)
-            path.reverse()
-        else:
-            visited = {u1}
-            q = deque([(u1, [u1])])
-            while q:
-                curr, p = q.popleft()
+            dist = {u1: 0.0}
+            parent = {}
+            pq = [(0.0, u1)]
+
+            while pq:
+                d, curr = heapq.heappop(pq)
                 if curr == u2:
-                    path = p
                     break
-                for nxt, _ in adj.get(curr, ()):
-                    if nxt not in visited:
-                        visited.add(nxt)
-                        q.append((nxt, p + [nxt]))
-            if not path:
-                path = [u1, u2]
+                if d > dist.get(curr, float("inf")):
+                    continue
+                for nxt, w in adj.get(curr, ()):
+                    nd = d + w
+                    if nd < dist.get(nxt, float("inf")):
+                        dist[nxt] = nd
+                        parent[nxt] = curr
+                        heapq.heappush(pq, (nd, nxt))
 
-        prompts = []
-        for u in path:
-            p = self._get_prompt(u)
-            if p and (not prompts or prompts[-1] != p):
-                prompts.append(p)
+            path = []
+            if u2 in dist:
+                curr = u2
+                while curr in parent:
+                    path.append(curr)
+                    curr = parent[curr]
+                path.append(u1)
+                path.reverse()
+            else:
+                visited = {u1}
+                q = deque([(u1, [u1])])
+                while q:
+                    curr, p = q.popleft()
+                    if curr == u2:
+                        path = p
+                        break
+                    for nxt, _ in adj.get(curr, ()):
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            q.append((nxt, p + [nxt]))
+                if not path:
+                    path = [u1, u2]
 
-        return prompts
+            prompts = []
+            for u in path:
+                p = self._get_prompt(u)
+                if p and (not prompts or prompts[-1] != p):
+                    prompts.append(p)
+
+            if not prompts:
+                if prompt_1:
+                    prompts.append(prompt_1)
+                if prompt_2 and prompt_2 != prompt_1:
+                    prompts.append(prompt_2)
+
+            return prompts
+        except Exception:
+            p1 = self._get_prompt(uuid_1)
+            p2 = self._get_prompt(uuid_2)
+            out = []
+            if p1:
+                out.append(p1)
+            if p2 and p2 != p1:
+                out.append(p2)
+            return out
