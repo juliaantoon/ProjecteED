@@ -16,16 +16,16 @@ import heapq
 from collections import defaultdict
 
 # Parametros de configuracion
-K_GRAPH = 24
+K_GRAPH = 18
 COST_MODE = "linear"
-HOP_COST = 0.25
-DUP_PENALTY = 0.50
-LEN_PENALTY = 0.015
+HOP_COST = 0.50
+DUP_PENALTY = 0.40
+LEN_PENALTY = 0.02
 SYMMETRIC = True
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
-K_STORED = 24
+K_STORED = 18
 PRECOMPUTED_TOPK = 10
 
 STOP_WORDS = {
@@ -69,11 +69,9 @@ class RecommenderSystem:
         self._uuid_to_idx = {}
         self._idx_to_uuid = {}
         self._norm_img_vecs = []
-        self._norm_txt_vecs = []
         self._prompts_cache = []
         self._words_cache = []
         self._wlen = []
-        self._word_to_idxs = defaultdict(list)
         self._dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None
@@ -127,42 +125,32 @@ class RecommenderSystem:
             return
 
         self._norm_img_vecs = [None] * n
-        self._norm_txt_vecs = [None] * n
         self._prompts_cache = [""] * n
         self._words_cache = [frozenset() for _ in range(n)]
-        self._word_to_idxs.clear()
         self._dim_buckets.clear()
 
         for i, key in enumerate(self._keys):
             prompt_str = self._get_prompt_by_idx(i)
             self._prompts_cache[i] = prompt_str
-            wset = frozenset(self._extract_words(prompt_str))
-            self._words_cache[i] = wset
-            for w in wset:
-                self._word_to_idxs[w].append(i)
+            self._words_cache[i] = frozenset(self._extract_words(prompt_str))
 
             raw_vec = self.vectors[key].get("image_embedding")
-            if raw_vec:
-                norm = math.sqrt(sum(x * x for x in raw_vec))
-                if norm > 0.0:
-                    inv_norm = 1.0 / norm
-                    norm_vec = tuple(x * inv_norm for x in raw_vec)
-                else:
-                    norm_vec = tuple(0.0 for _ in raw_vec)
+            if not raw_vec:
+                continue
 
-                self._norm_img_vecs[i] = norm_vec
+            norm = math.sqrt(sum(x * x for x in raw_vec))
+            if norm > 0.0:
+                inv_norm = 1.0 / norm
+                norm_vec = tuple(x * inv_norm for x in raw_vec)
+            else:
+                norm_vec = tuple(0.0 for _ in raw_vec)
 
-                top_dims = heapq.nlargest(N_TOP_DIMS, range(len(norm_vec)), key=lambda d: abs(norm_vec[d]))
-                for d in top_dims:
-                    sign = 1 if norm_vec[d] >= 0.0 else -1
-                    self._dim_buckets[(d, sign)].append(i)
+            self._norm_img_vecs[i] = norm_vec
 
-            raw_txt = self.vectors[key].get("text_embedding")
-            if raw_txt:
-                tnorm = math.sqrt(sum(x * x for x in raw_txt))
-                if tnorm > 0.0:
-                    inv_tnorm = 1.0 / tnorm
-                    self._norm_txt_vecs[i] = tuple(x * inv_tnorm for x in raw_txt)
+            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(norm_vec)), key=lambda d: abs(norm_vec[d]))
+            for d in top_dims:
+                sign = 1 if norm_vec[d] >= 0.0 else -1
+                self._dim_buckets[(d, sign)].append(i)
 
         self._wlen = [len(w) for w in self._words_cache]
         self._build_neighbors()
@@ -328,57 +316,15 @@ class RecommenderSystem:
 
         return ""
 
-    def _semantic_sim(self, i: int, j: int) -> float:
-        img_v1, img_v2 = self._norm_img_vecs[i], self._norm_img_vecs[j]
-        s_img = self._dot_normalized(img_v1, img_v2) if (img_v1 and img_v2) else 0.0
-
-        txt_v1, txt_v2 = self._norm_txt_vecs[i], self._norm_txt_vecs[j]
-        if txt_v1 and txt_v2:
-            s_txt = self._dot_normalized(txt_v1, txt_v2)
-            return 0.5 * s_img + 0.5 * s_txt
-        return s_img
-
     def _shortest_path(self, start_idx, goal_idx):
         INF = float("inf")
         dist = {start_idx: 0.0}
         prev = {}
         pq = [(0.0, start_idx)]
-
         graph = self._graph
         words = self._words_cache
         wlen = self._wlen
-        start_words = words[start_idx]
         goal_words = words[goal_idx]
-        endpoint_words = start_words | goal_words
-
-        bridge_edges = defaultdict(list)
-        candidate_bridges = set()
-        for w in endpoint_words:
-            for idx in self._word_to_idxs.get(w, ()):
-                if idx != start_idx and idx != goal_idx and self._prompts_cache[idx]:
-                    candidate_bridges.add(idx)
-
-        scored_bridges = []
-        for idx in candidate_bridges:
-            overlap = len(words[idx] & endpoint_words)
-            sim_end = max(self._semantic_sim(start_idx, idx), self._semantic_sim(goal_idx, idx))
-            scored_bridges.append((overlap * 0.25 + sim_end, idx))
-        scored_bridges.sort(reverse=True)
-        top_bridges = [idx for _, idx in scored_bridges[:80]]
-
-        anchors = [start_idx, goal_idx] + top_bridges
-        for a in anchors:
-            for b in top_bridges:
-                if a == b:
-                    continue
-                sim = self._semantic_sim(a, b)
-                if sim > 0.25:
-                    c = max(0.05, (1.0 - sim) + HOP_COST)
-                    bridge_edges[a].append((b, c))
-            if a != goal_idx:
-                sim_g = self._semantic_sim(a, goal_idx)
-                if sim_g > 0.25:
-                    bridge_edges[a].append((goal_idx, max(0.05, (1.0 - sim_g) + HOP_COST)))
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -388,30 +334,16 @@ class RecommenderSystem:
                 continue
 
             u_words = words[u]
-            sim_u_goal = self._semantic_sim(u, goal_idx)
-
-            neighbors = list(graph[u])
-            if u in bridge_edges:
-                neighbors.extend(bridge_edges[u])
-
-            for v, w in neighbors:
-                if v == start_idx:
-                    continue
+            for v, w in graph[u]:
                 if v == goal_idx:
                     nd = d + w
                 else:
                     v_words = words[v]
-                    shared_endpoints = len(v_words & endpoint_words)
-                    reward = 0.14 * min(shared_endpoints, 4)
-
-                    new_words = len(v_words - u_words)
-                    dup_pen = DUP_PENALTY if new_words == 0 else 0.0
-
-                    progress = max(0.0, self._semantic_sim(v, goal_idx) - sim_u_goal)
-                    progress_bonus = 0.20 * progress
-
-                    step_cost = max(0.04, w - reward - progress_bonus + dup_pen + wlen[v] * LEN_PENALTY)
-                    nd = d + step_cost
+                    smooth_overlap = len(v_words & (u_words | goal_words))
+                    step_adj = -0.06 * min(smooth_overlap, 3) + wlen[v] * LEN_PENALTY
+                    if not (v_words - u_words):
+                        step_adj += DUP_PENALTY
+                    nd = d + max(0.05, w + step_adj)
 
                 if nd < dist.get(v, INF):
                     dist[v] = nd
