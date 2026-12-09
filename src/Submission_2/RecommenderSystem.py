@@ -20,6 +20,7 @@ Phases:
 import heapq
 import json
 import math
+from operator import mul
 import os
 import re
 from datetime import datetime
@@ -179,11 +180,9 @@ class RecommenderSystem:
     def _normalize_vec(vec):
         if not vec:
             return (), 0.0
-        norm_sq = 0.0
-        for x in vec:
-            norm_sq += x * x
+        norm_sq = math.fsum(x * x for x in vec)
         if norm_sq <= 0.0:
-            return tuple(0.0 for _ in vec), 0.0
+            return (), 0.0
         norm = math.sqrt(norm_sq)
         inv = 1.0 / norm
         return tuple(x * inv for x in vec), norm
@@ -308,31 +307,29 @@ class RecommenderSystem:
         if not q_unit:
             return gallery
 
-        q_energy = 0.0
-        for x in q_unit:
-            q_energy += x * x
-        if q_energy <= 0.0:
-            return gallery
-
-        heap = []
+        fsum = math.fsum
+        dot_fn = sum
+        mul_fn = mul
         uuids = self._uuids
         unit_vecs = self._unit_vecs
+        n = len(unit_vecs)
 
-        for idx, cand_unit in enumerate(unit_vecs):
-            if idx == q_idx or not cand_unit:
+        scores = []
+        append = scores.append
+        for idx in range(n):
+            if idx == q_idx:
                 continue
+            cand_unit = unit_vecs[idx]
+            if cand_unit:
+                append((dot_fn(map(mul_fn, q_unit, cand_unit)), uuids[idx]))
 
-            sim = 0.0
-            for a, b in zip(q_unit, cand_unit):
-                sim += a * b
+        if len(scores) <= k:
+            scores.sort(key=lambda item: item[0], reverse=True)
+            gallery.images = [u for _, u in scores]
+        else:
+            top_k = heapq.nlargest(k, scores, key=lambda item: item[0])
+            gallery.images = [u for _, u in top_k]
 
-            if len(heap) < k:
-                heapq.heappush(heap, (sim, uuids[idx]))
-            elif sim > heap[0][0]:
-                heapq.heapreplace(heap, (sim, uuids[idx]))
-
-        heap.sort(key=lambda item: item[0], reverse=True)
-        gallery.images = [u for _, u in heap]
         return gallery
 
     def _get_prompt_for_uuid(self, uuid: str) -> str:
@@ -396,10 +393,7 @@ class RecommenderSystem:
         vb = self._unit_vecs[idx_b]
         if not va or not vb:
             return 0.0
-        dot = 0.0
-        for a, b in zip(va, vb):
-            dot += a * b
-        return dot
+        return sum(map(mul, va, vb))
 
     def _select_candidate_nodes(self, uuid_1: str, uuid_2: str, max_candidates: int = 180):
         candidates = {uuid_1, uuid_2}
@@ -422,10 +416,7 @@ class RecommenderSystem:
                     for idx, cand_unit in enumerate(self._unit_vecs):
                         if not cand_unit:
                             continue
-                        s = 0.0
-                        for a, b in zip(mid_unit, cand_unit):
-                            s += a * b
-                        scored_mid.append((s, self._uuids[idx]))
+                        scored_mid.append((sum(map(mul, mid_unit, cand_unit)), self._uuids[idx]))
                     scored_mid.sort(key=lambda x: x[0], reverse=True)
                     for _, u in scored_mid[:40]:
                         candidates.add(u)
@@ -504,14 +495,14 @@ class RecommenderSystem:
 
         u1 = str(uuid_1)
         u2 = str(uuid_2)
-        prompt_1 = self._get_prompt_for_uuid(u1)
-        prompt_2 = self._get_prompt_for_uuid(u2)
+        prompt_1 = self._get_prompt_for_uuid(u1) or u1
+        prompt_2 = self._get_prompt_for_uuid(u2) or u2
 
         if u1 == u2:
-            return [prompt_1] if prompt_1 else []
+            return [prompt_1]
 
         if u1 not in self.vectors or u2 not in self.vectors:
-            return [p for p in (prompt_1, prompt_2) if p]
+            return [prompt_1, prompt_2]
 
         nodes = self._select_candidate_nodes(u1, u2, max_candidates=180)
         if u1 not in nodes:
@@ -568,9 +559,9 @@ class RecommenderSystem:
             if p and (not prompts or prompts[-1] != p):
                 prompts.append(p)
 
-        if prompt_1 and (not prompts or prompts[0] != prompt_1):
+        if not prompts or prompts[0] != prompt_1:
             prompts.insert(0, prompt_1)
-        if prompt_2 and (not prompts or prompts[-1] != prompt_2):
+        if prompts[-1] != prompt_2:
             prompts.append(prompt_2)
 
         return prompts
