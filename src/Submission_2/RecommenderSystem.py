@@ -18,7 +18,7 @@ from collections import defaultdict
 # Parametros de configuracion
 K_GRAPH = 18
 COST_MODE = "linear"
-HOP_COST = 0.55
+HOP_COST = 0.62
 DUP_PENALTY = 0.40
 LEN_PENALTY = 0.02
 SYMMETRIC = True
@@ -349,7 +349,7 @@ class RecommenderSystem:
                     v_words = words[v]
                     step_jacc = self._jaccard_step(u_words, v_words)
                     goal_jacc = self._jaccard_step(v_words, goal_words)
-                    grad_bonus = 0.12 * step_jacc + 0.08 * goal_jacc
+                    grad_bonus = 0.10 * step_jacc + 0.14 * goal_jacc
                     len_pen = wlen[v] * LEN_PENALTY
                     dup_pen = DUP_PENALTY if v_words == u_words else 0.0
                     nd = d + max(0.05, w - grad_bonus + len_pen + dup_pen)
