@@ -22,16 +22,7 @@ import json
 import math
 import re
 
-
-try:
-    from Gallery import Gallery
-except ImportError:
-    try:
-        from gallery import Gallery
-    except ImportError:
-        class Gallery:
-            def __init__(self, images=None):
-                self.images = list(images) if images is not None else []
+from Gallery import Gallery
 
 
 _STOPWORDS = {
@@ -83,6 +74,34 @@ class RecommenderSystem:
                 data = json.load(f)
             if isinstance(data, dict):
                 self.vectors = data
+            elif isinstance(data, list):
+                parsed = {}
+                for item in data:
+                    if isinstance(item, dict):
+                        uid = item.get("uuid") or item.get("id")
+                        if uid is not None:
+                            parsed[str(uid)] = item
+                self.vectors = parsed
+
+    @staticmethod
+    def _extract_img_vec(entry):
+        if not isinstance(entry, dict):
+            return None
+        for key in ("image_embedding", "img_embedding", "image_vector", "embedding", "vector"):
+            val = entry.get(key)
+            if isinstance(val, list) and len(val) > 0:
+                return val
+        return None
+
+    @staticmethod
+    def _extract_txt_vec(entry):
+        if not isinstance(entry, dict):
+            return None
+        for key in ("text_embedding", "txt_embedding", "text_vector"):
+            val = entry.get(key)
+            if isinstance(val, list) and len(val) > 0:
+                return val
+        return None
 
     @staticmethod
     def _normalize_vector(vec):
@@ -115,8 +134,8 @@ class RecommenderSystem:
         for uuid, entry in self.vectors.items():
             if not isinstance(entry, dict):
                 continue
-            img_emb = entry.get("image_embedding")
-            txt_emb = entry.get("text_embedding")
+            img_emb = self._extract_img_vec(entry)
+            txt_emb = self._extract_txt_vec(entry)
 
             norm_img = self._normalize_vector(img_emb)
             if norm_img is not None:
@@ -170,9 +189,7 @@ class RecommenderSystem:
         if normalized and uuid in self._norm_img_vecs:
             return self._norm_img_vecs[uuid]
         entry = self.vectors.get(uuid)
-        if not isinstance(entry, dict):
-            return None
-        vec = entry.get("image_embedding")
+        vec = self._extract_img_vec(entry)
         if not vec:
             return None
         return self._normalize_vector(vec) if normalized else vec
@@ -181,9 +198,7 @@ class RecommenderSystem:
         if normalized and uuid in self._norm_txt_vecs:
             return self._norm_txt_vecs[uuid]
         entry = self.vectors.get(uuid)
-        if not isinstance(entry, dict):
-            return None
-        vec = entry.get("text_embedding")
+        vec = self._extract_txt_vec(entry)
         if not vec:
             return None
         return self._normalize_vector(vec) if normalized else vec
@@ -191,25 +206,37 @@ class RecommenderSystem:
     def _resolve_uuid(self, identifier: str) -> str:
         if not identifier:
             return ""
-        if identifier in self.vectors:
-            return identifier
+        s_id = str(identifier)
+        if s_id in self.vectors:
+            return s_id
         if self.image_id is not None:
             get_uuid_fn = getattr(self.image_id, "get_uuid", None)
             if callable(get_uuid_fn):
-                mapped = get_uuid_fn(identifier)
-                if mapped and mapped in self.vectors:
+                mapped = get_uuid_fn(s_id)
+                if mapped and str(mapped) in self.vectors:
                     return str(mapped)
-        return str(identifier)
+        return s_id
 
     def _get_prompt(self, uuid: str) -> str:
         resolved = self._resolve_uuid(uuid)
-        if self.image_data is None:
-            return ""
-        get_prompt_fn = getattr(self.image_data, "get_prompt", None)
-        if callable(get_prompt_fn):
-            prompt = get_prompt_fn(resolved)
-            if prompt and prompt != "None":
-                return str(prompt)
+        if self.image_data is not None:
+            get_prompt_fn = getattr(self.image_data, "get_prompt", None)
+            if callable(get_prompt_fn):
+                prompt = get_prompt_fn(resolved)
+                if prompt is None and hasattr(self.image_data, "load_metadata"):
+                    try:
+                        self.image_data.load_metadata(resolved)
+                        prompt = get_prompt_fn(resolved)
+                    except Exception:
+                        prompt = None
+                if prompt and str(prompt) != "None":
+                    return str(prompt)
+        entry = self.vectors.get(resolved)
+        if isinstance(entry, dict):
+            for key in ("prompt", "text", "caption"):
+                val = entry.get(key)
+                if val and str(val) != "None":
+                    return str(val)
         return ""
 
     @staticmethod
@@ -258,22 +285,20 @@ class RecommenderSystem:
             gallery.images = []
             return gallery
 
-        candidates = self._norm_img_vecs if self._preprocessed else {
-            u: v.get("image_embedding")
-            for u, v in self.vectors.items()
-            if isinstance(v, dict) and v.get("image_embedding")
-        }
-
-        scored = []
         if self._preprocessed:
-            for cand_uuid, cand_vec in candidates.items():
+            scored = []
+            for cand_uuid, cand_vec in self._norm_img_vecs.items():
                 if cand_uuid == resolved_uuid:
                     continue
                 sim = self._dot(query_vec, cand_vec)
                 scored.append((sim, cand_uuid))
         else:
-            for cand_uuid, cand_vec in candidates.items():
+            scored = []
+            for cand_uuid, entry in self.vectors.items():
                 if cand_uuid == resolved_uuid:
+                    continue
+                cand_vec = self._extract_img_vec(entry)
+                if not cand_vec:
                     continue
                 sim = self.cosine_similarity(query_vec, cand_vec)
                 scored.append((sim, cand_uuid))
@@ -445,4 +470,5 @@ class RecommenderSystem:
             p = self._get_prompt(u)
             if p and (not prompts or prompts[-1] != p):
                 prompts.append(p)
+
         return prompts
