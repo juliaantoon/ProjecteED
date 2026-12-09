@@ -89,6 +89,22 @@ class RecommenderSystem:
         known_uuids = set()
         fn_to_uuid = {}
 
+        if self.image_id is not None:
+            file_map = getattr(self.image_id, "_file_to_uuid", None)
+            if isinstance(file_map, dict):
+                for fpath, u in file_map.items():
+                    if u is not None:
+                        u_str = str(u)
+                        f_str = str(fpath)
+                        known_uuids.add(u_str)
+                        fn_to_uuid.setdefault(f_str, u_str)
+                        fn_to_uuid.setdefault(os.path.basename(f_str), u_str)
+
+            active_uuids = getattr(self.image_id, "_active_uuids", None)
+            if active_uuids:
+                for u in active_uuids:
+                    known_uuids.add(str(u))
+
         images_dict = getattr(self.image_data, "_images", None) if self.image_data is not None else None
         if isinstance(images_dict, dict):
             for u in images_dict:
@@ -104,34 +120,9 @@ class RecommenderSystem:
                     except Exception:
                         pass
 
-        if self.image_id is not None:
-            for attr in ("_id_to_filename", "_uuid_to_filename", "uuid_to_filename"):
-                mapping = getattr(self.image_id, attr, None)
-                if isinstance(mapping, dict):
-                    for u, fname in mapping.items():
-                        u_str = str(u)
-                        known_uuids.add(u_str)
-                        if fname:
-                            f_str = str(fname)
-                            fn_to_uuid.setdefault(f_str, u_str)
-                            fn_to_uuid.setdefault(os.path.basename(f_str), u_str)
-
-            for attr in ("_filename_to_id", "_filename_to_uuid", "filename_to_uuid"):
-                mapping = getattr(self.image_id, attr, None)
-                if isinstance(mapping, dict):
-                    for fname, u in mapping.items():
-                        if u is not None:
-                            u_str = str(u)
-                            known_uuids.add(u_str)
-                            fn_to_uuid.setdefault(str(fname), u_str)
-                            fn_to_uuid.setdefault(os.path.basename(str(fname)), u_str)
-
         return known_uuids, fn_to_uuid
 
     def _resolve_key_to_uuid(self, raw_key: str, known_uuids: set, filename_to_uuid: dict):
-        if not known_uuids:
-            return str(raw_key)
-
         key_str = str(raw_key)
         if key_str in known_uuids:
             return key_str
@@ -143,18 +134,15 @@ class RecommenderSystem:
         if base in filename_to_uuid:
             return filename_to_uuid[base]
 
-        if self.image_id is not None:
-            for method_name in ("get_uuid", "get_uuid_from_filename", "filename_to_uuid", "generate_uuid"):
-                fn = getattr(self.image_id, method_name, None)
-                if callable(fn):
-                    try:
-                        cand = fn(key_str) or fn(base)
-                        if cand and str(cand) in known_uuids:
-                            return str(cand)
-                    except Exception:
-                        pass
+        if self.image_id is not None and hasattr(self.image_id, "get_uuid"):
+            try:
+                cand = self.image_id.get_uuid(key_str)
+                if cand:
+                    return str(cand)
+            except Exception:
+                pass
 
-        return None
+        return key_str
 
     def _load_vectors(self):
         if not self.vectors_path or not os.path.exists(self.vectors_path):
@@ -176,16 +164,13 @@ class RecommenderSystem:
             if not isinstance(entry, dict):
                 continue
             uuid = self._resolve_key_to_uuid(raw_key, known_uuids, fn_to_uuid)
-            if uuid is None:
-                continue
-
             img_emb = entry.get("image_embedding")
             txt_emb = entry.get("text_embedding")
 
-            if img_emb is not None and len(img_emb) > 0:
+            if isinstance(img_emb, list) and len(img_emb) > 0:
                 loaded[uuid] = {
                     "image_embedding": img_emb,
-                    "text_embedding": txt_emb if (txt_emb is not None and len(txt_emb) > 0) else None,
+                    "text_embedding": txt_emb if (isinstance(txt_emb, list) and len(txt_emb) > 0) else None,
                 }
 
         self.vectors = loaded
@@ -308,13 +293,14 @@ class RecommenderSystem:
         gallery = Gallery()
         gallery.images = []
 
-        if k <= 0 or query_uuid not in self.vectors:
+        if k <= 0:
             return gallery
 
         if not self._preprocessed:
             self.preprocess()
 
-        q_idx = self._uuid_to_idx.get(query_uuid)
+        q_key = str(query_uuid)
+        q_idx = self._uuid_to_idx.get(q_key)
         if q_idx is None:
             return gallery
 
@@ -516,20 +502,22 @@ class RecommenderSystem:
         if not self._preprocessed:
             self.preprocess()
 
-        prompt_1 = self._get_prompt_for_uuid(uuid_1)
-        prompt_2 = self._get_prompt_for_uuid(uuid_2)
+        u1 = str(uuid_1)
+        u2 = str(uuid_2)
+        prompt_1 = self._get_prompt_for_uuid(u1)
+        prompt_2 = self._get_prompt_for_uuid(u2)
 
-        if uuid_1 == uuid_2:
+        if u1 == u2:
             return [prompt_1] if prompt_1 else []
 
-        if uuid_1 not in self.vectors and uuid_2 not in self.vectors:
+        if u1 not in self.vectors or u2 not in self.vectors:
             return [p for p in (prompt_1, prompt_2) if p]
 
-        nodes = self._select_candidate_nodes(uuid_1, uuid_2, max_candidates=180)
-        if uuid_1 not in nodes:
-            nodes.append(uuid_1)
-        if uuid_2 not in nodes:
-            nodes.append(uuid_2)
+        nodes = self._select_candidate_nodes(u1, u2, max_candidates=180)
+        if u1 not in nodes:
+            nodes.append(u1)
+        if u2 not in nodes:
+            nodes.append(u2)
 
         adj = {u: [] for u in nodes}
         k_neighbors = 10
@@ -546,13 +534,13 @@ class RecommenderSystem:
             scored.sort(key=lambda x: x[0])
             adj[u] = scored[:k_neighbors]
 
-        dist = {uuid_1: 0.0}
+        dist = {u1: 0.0}
         parent = {}
-        pq = [(0.0, uuid_1)]
+        pq = [(0.0, u1)]
 
         while pq:
             d, curr = heapq.heappop(pq)
-            if curr == uuid_2:
+            if curr == u2:
                 break
             if d > dist.get(curr, float("inf")):
                 continue
@@ -564,15 +552,15 @@ class RecommenderSystem:
                     heapq.heappush(pq, (nd, nxt))
 
         path_uuids = []
-        if uuid_2 in dist:
-            curr = uuid_2
+        if u2 in dist:
+            curr = u2
             while curr in parent:
                 path_uuids.append(curr)
                 curr = parent[curr]
-            path_uuids.append(uuid_1)
+            path_uuids.append(u1)
             path_uuids.reverse()
         else:
-            path_uuids = [uuid_1, uuid_2]
+            path_uuids = [u1, u2]
 
         prompts = []
         for u in path_uuids:
