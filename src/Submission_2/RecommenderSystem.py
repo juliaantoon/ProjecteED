@@ -14,6 +14,7 @@ import math
 import re
 import heapq
 from collections import defaultdict
+from operator import mul
 
 # Parametros de configuracion
 K_GRAPH = 18
@@ -138,7 +139,7 @@ class RecommenderSystem:
             if not raw_vec:
                 continue
 
-            norm = math.sqrt(sum(x * x for x in raw_vec))
+            norm = math.sqrt(sum(map(mul, raw_vec, raw_vec)))
             if norm > 0.0:
                 inv_norm = 1.0 / norm
                 norm_vec = tuple(x * inv_norm for x in raw_vec)
@@ -161,16 +162,16 @@ class RecommenderSystem:
     def cosine_similarity(vec_a, vec_b):
         if not vec_a or not vec_b:
             return 0.0
-        dot = sum(a * b for a, b in zip(vec_a, vec_b))
-        norm_a = math.sqrt(sum(a * a for a in vec_a))
-        norm_b = math.sqrt(sum(b * b for b in vec_b))
+        dot = sum(map(mul, vec_a, vec_b))
+        norm_a = math.sqrt(sum(map(mul, vec_a, vec_a)))
+        norm_b = math.sqrt(sum(map(mul, vec_b, vec_b)))
         if norm_a and norm_b:
             return dot / (norm_a * norm_b)
         return 0.0
 
     @staticmethod
     def _dot_normalized(v1, v2):
-        return sum(a * b for a, b in zip(v1, v2))
+        return sum(map(mul, v1, v2))
 
     def _build_neighbors(self):
         if self._neighbors is not None:
@@ -180,6 +181,7 @@ class RecommenderSystem:
         self._neighbors = [[] for _ in range(n)]
         self._topk = {}
         vecs = self._norm_img_vecs
+        dot = self._dot_normalized
         k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
 
         for i in range(n):
@@ -202,7 +204,7 @@ class RecommenderSystem:
 
             nbrs = heapq.nlargest(
                 k_store,
-                ((self._dot_normalized(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
+                ((dot(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
                 key=lambda x: x[0]
             )
             self._neighbors[i] = nbrs
@@ -254,7 +256,8 @@ class RecommenderSystem:
             candidates = [i for i in range(len(self._keys)) if i != q_idx]
 
         vecs = self._norm_img_vecs
-        scored = [(self._dot_normalized(q_vec, vecs[c_idx]), c_idx) for c_idx in candidates if vecs[c_idx] is not None]
+        dot = self._dot_normalized
+        scored = [(dot(q_vec, vecs[c_idx]), c_idx) for c_idx in candidates if vecs[c_idx] is not None]
         top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
@@ -340,7 +343,7 @@ class RecommenderSystem:
                 else:
                     p = pen.get(v)
                     if p is None:
-                        p = len(words[v] & endpoint_words) - DUP_PENALTY + wlen[v] * LEN_PENALTY
+                        p = len(words[v] & endpoint_words) * DUP_PENALTY + wlen[v] * LEN_PENALTY
                         pen[v] = p
                     nd = d + w + p
 
