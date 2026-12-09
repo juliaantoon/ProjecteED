@@ -1,16 +1,6 @@
-# -*- coding: utf-8 -*-
-"""
-RecommenderSystem.py
-
-Sistema de recomendacion de imagenes para las fases 2 y 3.
-Utiliza embeddings CLIP para encontrar imagenes similares
-y generar caminos de transicion.
-
-Fase 2: find_similar_images()
-Fase 3: find_transition_prompts()
-"""
 import json
 import os
+import uuid
 import heapq
 import random
 from array import array
@@ -66,6 +56,24 @@ class RecommenderSystem:
         n = sqrt(sum(x * x for x in v)) or 1.0
         return array('f', [x / n for x in v])
 
+    def _candidates(self, key):
+        base = os.path.basename(key)
+        stem = os.path.splitext(base)[0]
+        names = [key, base, stem, stem + ".png"]
+        out = list(names)
+        gen = getattr(self.image_id, "generate_uuid", None) if self.image_id is not None else None
+        if gen:
+            for n in names:
+                try:
+                    r = gen(n)
+                    if r:
+                        out.append(r)
+                except Exception:
+                    pass
+        for n in names:
+            out.append(uuid.uuid5(uuid.NAMESPACE_URL, n))
+        return [str(c) for c in out]
+
     def preprocess(self):
         """
         Preprocess and prepare data structures for efficient queries.
@@ -79,31 +87,45 @@ class RecommenderSystem:
             return
         with open(self.vectors_path, "r", encoding="utf-8") as f:
             raw = json.load(f)["vectors"]
-        images = self.image_data._images
-        stem2uuid = {}
-        for u in images:
-            fn = self.image_data.get_filename(u)
+        keymap = {str(k): k for k in self.image_data._images}
+        fn2u = {}
+        for ks, k in keymap.items():
+            try:
+                fn = self.image_data.get_filename(k)
+            except Exception:
+                fn = None
             if fn:
-                stem2uuid[os.path.splitext(os.path.basename(str(fn)))[0]] = u
+                fn2u[os.path.splitext(os.path.basename(str(fn)))[0]] = ks
         ids, img, txt = [], [], []
+        seen = set()
         for key, d in raw.items():
-            if key in images:
+            u = None
+            if key in keymap:
                 u = key
             else:
-                u = stem2uuid.get(os.path.splitext(os.path.basename(key))[0])
-            if u is None:
+                stem = os.path.splitext(os.path.basename(key))[0]
+                if stem in fn2u:
+                    u = fn2u[stem]
+                else:
+                    for c in self._candidates(key):
+                        if c in keymap:
+                            u = c
+                            break
+            if u is None or u in seen:
                 continue
+            seen.add(u)
             ids.append(u)
             img.append(self._unit(d["image_embedding"]))
             t = d.get("text_embedding")
             txt.append(self._unit(t) if t else None)
         del raw
+        self.keymap = keymap
         self.ids = ids
         self.img = img
         self.txt = txt
         self.pos = {u: i for i, u in enumerate(ids)}
         self.vectors = {u: {"image_embedding": img[i], "text_embedding": txt[i]} for i, u in enumerate(ids)}
-        self.prompts = [str(self.image_data.get_prompt(u) or "") for u in ids]
+        self.prompts = [str(self.image_data.get_prompt(keymap[u]) or "") for u in ids]
         dim = len(img[0])
         rng = random.Random(12345)
         proj = [[rng.gauss(0, 1) for _ in range(dim)] for _ in range(self.PROJ_DIMS)]
@@ -172,7 +194,7 @@ class RecommenderSystem:
         gallery = Gallery()
         if not self._ready:
             self.preprocess()
-        qi = self.pos.get(query_uuid)
+        qi = self.pos.get(str(query_uuid))
         if qi is None:
             return gallery
         ql = self.low[qi]
@@ -229,12 +251,14 @@ class RecommenderSystem:
         """
         fallback = []
         try:
-            p1 = str(self.image_data.get_prompt(uuid_1))
-            p2 = str(self.image_data.get_prompt(uuid_2))
-            fallback = [p1, p2]
             if not self._ready:
                 self.preprocess()
-            ia, ib = self.pos[uuid_1], self.pos[uuid_2]
+            k1 = self.keymap.get(str(uuid_1), uuid_1)
+            k2 = self.keymap.get(str(uuid_2), uuid_2)
+            p1 = str(self.image_data.get_prompt(k1))
+            p2 = str(self.image_data.get_prompt(k2))
+            fallback = [p1, p2]
+            ia, ib = self.pos[str(uuid_1)], self.pos[str(uuid_2)]
             n = max(2, self.P3_NODES)
             used, used_prompts, path = {ia, ib}, {p1, p2}, [p1]
             for k in range(1, n - 1):
