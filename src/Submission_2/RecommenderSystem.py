@@ -16,16 +16,16 @@ import heapq
 from collections import defaultdict
 
 # Parametros de configuracion
-K_GRAPH = 18
+K_GRAPH = 24
 COST_MODE = "linear"
-HOP_COST = 0.50
-DUP_PENALTY = 0.40
-LEN_PENALTY = 0.02
+HOP_COST = 0.35
+DUP_PENALTY = 0.45
+LEN_PENALTY = 0.015
 SYMMETRIC = True
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
-K_STORED = 18
+K_STORED = 24
 PRECOMPUTED_TOPK = 10
 
 STOP_WORDS = {
@@ -72,6 +72,7 @@ class RecommenderSystem:
         self._prompts_cache = []
         self._words_cache = []
         self._wlen = []
+        self._word_to_idxs = defaultdict(list)
         self._dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None
@@ -127,12 +128,16 @@ class RecommenderSystem:
         self._norm_img_vecs = [None] * n
         self._prompts_cache = [""] * n
         self._words_cache = [frozenset() for _ in range(n)]
+        self._word_to_idxs.clear()
         self._dim_buckets.clear()
 
         for i, key in enumerate(self._keys):
             prompt_str = self._get_prompt_by_idx(i)
             self._prompts_cache[i] = prompt_str
-            self._words_cache[i] = frozenset(self._extract_words(prompt_str))
+            wset = frozenset(self._extract_words(prompt_str))
+            self._words_cache[i] = wset
+            for w in wset:
+                self._word_to_idxs[w].append(i)
 
             raw_vec = self.vectors[key].get("image_embedding")
             if not raw_vec:
@@ -324,7 +329,9 @@ class RecommenderSystem:
         graph = self._graph
         words = self._words_cache
         wlen = self._wlen
+        start_words = words[start_idx]
         goal_words = words[goal_idx]
+        target_words = start_words | goal_words
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -335,15 +342,24 @@ class RecommenderSystem:
 
             u_words = words[u]
             for v, w in graph[u]:
+                if v == start_idx:
+                    continue
                 if v == goal_idx:
                     nd = d + w
                 else:
                     v_words = words[v]
-                    smooth_overlap = len(v_words & (u_words | goal_words))
-                    step_adj = -0.06 * min(smooth_overlap, 3) + wlen[v] * LEN_PENALTY
+                    curr_overlap = len(v_words & u_words)
+                    goal_overlap = len(v_words & goal_words)
+                    target_overlap = len(v_words & target_words)
+                    adj = (
+                        -0.05 * min(curr_overlap, 3)
+                        - 0.04 * min(goal_overlap, 3)
+                        - 0.03 * min(target_overlap, 4)
+                        + wlen[v] * LEN_PENALTY
+                    )
                     if not (v_words - u_words):
-                        step_adj += DUP_PENALTY
-                    nd = d + max(0.05, w + step_adj)
+                        adj += DUP_PENALTY
+                    nd = d + max(0.05, w + adj)
 
                 if nd < dist.get(v, INF):
                     dist[v] = nd
