@@ -376,33 +376,6 @@ class RecommenderSystem:
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
-        vecs = self._norm_img_vecs
-        va = vecs[start_idx]
-        vb = vecs[goal_idx]
-        steps = len(path_indices)
-
-        if steps > 2 and va is not None and vb is not None:
-            used = {start_idx, goal_idx}
-            chosen = [start_idx]
-            for i in range(1, steps - 1):
-                t = i / (steps - 1)
-                target = [(1.0 - t) * x + t * y for x, y in zip(va, vb)]
-                best = -2.0
-                best_idx = None
-                for j, v in enumerate(vecs):
-                    if v is None or j in used or not self._prompts_cache[j]:
-                        continue
-                    s = sum(a * b for a, b in zip(target, v))
-                    if s > best:
-                        best = s
-                        best_idx = j
-                if best_idx is None:
-                    best_idx = path_indices[i]
-                used.add(best_idx)
-                chosen.append(best_idx)
-            chosen.append(goal_idx)
-            path_indices = chosen
-
         prompts = []
         for idx in path_indices:
             prompt = self._prompts_cache[idx]
