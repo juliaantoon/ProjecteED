@@ -445,5 +445,4 @@ class RecommenderSystem:
             p = self._get_prompt(u)
             if p and (not prompts or prompts[-1] != p):
                 prompts.append(p)
-
         return prompts
