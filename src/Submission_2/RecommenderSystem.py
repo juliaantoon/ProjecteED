@@ -24,6 +24,11 @@ import re
 
 from Gallery import Gallery
 
+try:
+    import numpy as np
+except ImportError:  # Fallback si numpy no está instalado en el entorno de evaluación
+    np = None
+
 
 _STOPWORDS = {
     "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for",
@@ -69,11 +74,23 @@ class RecommenderSystem:
         self._prompt_tokens = {}
         self._preprocessed = False
 
+        # Matrices aceleradas con NumPy (si está disponible)
+        self._np_img_matrix = None
+        self._np_img_uuids = []
+        self._np_uuid_to_row = {}
+
         if vectors_path:
             with open(vectors_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                self.vectors = data
+                if (
+                    "vectors" in data
+                    and isinstance(data["vectors"], dict)
+                    and len(data) <= 3
+                ):
+                    self.vectors = data["vectors"]
+                else:
+                    self.vectors = data
             elif isinstance(data, list):
                 parsed = {}
                 for item in data:
@@ -149,6 +166,18 @@ class RecommenderSystem:
             if prompt:
                 self._prompt_tokens[uuid] = self._extract_keywords(prompt)
 
+        if np is not None and self._norm_img_vecs:
+            self._np_img_uuids = list(self._norm_img_vecs.keys())
+            self._np_uuid_to_row = {u: idx for idx, u in enumerate(self._np_img_uuids)}
+            self._np_img_matrix = np.asarray(
+                [self._norm_img_vecs[u] for u in self._np_img_uuids],
+                dtype=np.float32,
+            )
+        else:
+            self._np_img_matrix = None
+            self._np_img_uuids = []
+            self._np_uuid_to_row = {}
+
         self._preprocessed = True
 
     @staticmethod
@@ -179,7 +208,6 @@ class RecommenderSystem:
             return 0.0
 
         dot = sum(a * b for a, b in zip(vec_a, vec_b))
-
         norm_a = sum(a * a for a in vec_a) ** 0.5
         norm_b = sum(b * b for b in vec_b) ** 0.5
 
@@ -270,14 +298,31 @@ class RecommenderSystem:
 - Metric: Recall@100 (your top-10 vs ground truth top-100)
 - Timing: Tested on 1,000 queries
 - Scoring: 25 pts for precision + 15 pts for speed
-
-
-        TODO: Implement this method
         """
         gallery = Gallery()
         resolved_uuid = self._resolve_uuid(query_uuid)
         if k <= 0 or resolved_uuid not in self.vectors:
             gallery.images = []
+            return gallery
+
+        if (
+            self._preprocessed
+            and self._np_img_matrix is not None
+            and resolved_uuid in self._np_uuid_to_row
+        ):
+            q_idx = self._np_uuid_to_row[resolved_uuid]
+            q_vec = self._np_img_matrix[q_idx]
+            sims = self._np_img_matrix @ q_vec
+            sims[q_idx] = -2.0
+
+            n_items = len(sims)
+            if k >= n_items:
+                order = np.argsort(-sims)
+            else:
+                top_unsorted = np.argpartition(-sims, k)[:k]
+                order = top_unsorted[np.argsort(-sims[top_unsorted])]
+
+            gallery.images = [self._np_img_uuids[int(i)] for i in order]
             return gallery
 
         query_vec = self._get_image_vector(resolved_uuid, normalized=self._preprocessed)
@@ -286,12 +331,11 @@ class RecommenderSystem:
             return gallery
 
         if self._preprocessed:
-            scored = []
-            for cand_uuid, cand_vec in self._norm_img_vecs.items():
-                if cand_uuid == resolved_uuid:
-                    continue
-                sim = self._dot(query_vec, cand_vec)
-                scored.append((sim, cand_uuid))
+            scored = [
+                (self._dot(query_vec, cand_vec), cand_uuid)
+                for cand_uuid, cand_vec in self._norm_img_vecs.items()
+                if cand_uuid != resolved_uuid
+            ]
         else:
             scored = []
             for cand_uuid, entry in self.vectors.items():
@@ -300,8 +344,7 @@ class RecommenderSystem:
                 cand_vec = self._extract_img_vec(entry)
                 if not cand_vec:
                     continue
-                sim = self.cosine_similarity(query_vec, cand_vec)
-                scored.append((sim, cand_uuid))
+                scored.append((self.cosine_similarity(query_vec, cand_vec), cand_uuid))
 
         top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
         gallery.images = [uuid for _, uuid in top_k]
@@ -313,12 +356,20 @@ class RecommenderSystem:
         if img_u is None or img_v is None:
             return 0.0
 
-        img_sim = self._dot(img_u, img_v) if self._preprocessed else self.cosine_similarity(img_u, img_v)
+        img_sim = (
+            self._dot(img_u, img_v)
+            if self._preprocessed
+            else self.cosine_similarity(img_u, img_v)
+        )
 
         txt_u = self._get_text_vector(u, normalized=self._preprocessed)
         txt_v = self._get_text_vector(v, normalized=self._preprocessed)
         if txt_u is not None and txt_v is not None:
-            txt_sim = self._dot(txt_u, txt_v) if self._preprocessed else self.cosine_similarity(txt_u, txt_v)
+            txt_sim = (
+                self._dot(txt_u, txt_v)
+                if self._preprocessed
+                else self.cosine_similarity(txt_u, txt_v)
+            )
             sim = 0.75 * img_sim + 0.25 * txt_sim
         else:
             sim = img_sim
@@ -331,7 +382,7 @@ class RecommenderSystem:
             if union > 0:
                 sim += 0.1 * (inter / union)
 
-        return sim
+        return min(1.0, sim)
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         """
@@ -372,8 +423,6 @@ class RecommenderSystem:
         Key considerations:
 - Path quality: Should gradually transition from uuid_1 to uuid_2
 - Path length: Shorter paths are faster but may skip important intermediates
-
-        TODO: Implement this method
         """
         u1 = self._resolve_uuid(uuid_1)
         u2 = self._resolve_uuid(uuid_2)
@@ -381,7 +430,10 @@ class RecommenderSystem:
         if u1 not in self.vectors or u2 not in self.vectors:
             return []
 
-        if self._get_image_vector(u1) is None or self._get_image_vector(u2) is None:
+        if (
+            self._get_image_vector(u1, normalized=self._preprocessed) is None
+            or self._get_image_vector(u2, normalized=self._preprocessed) is None
+        ):
             return []
 
         if u1 == u2:
@@ -397,14 +449,25 @@ class RecommenderSystem:
         neighbors_1 = set(self.find_similar_images(u1, k=25).images)
         neighbors_2 = set(self.find_similar_images(u2, k=25).images)
 
-        keyword_candidates = []
+        ranked_kw_candidates = []
         if target_keywords and self._prompt_tokens:
             for u, tokens in self._prompt_tokens.items():
-                if u != u1 and u != u2 and (tokens & target_keywords):
-                    keyword_candidates.append(u)
-            keyword_candidates = keyword_candidates[:60]
+                if u != u1 and u != u2:
+                    overlap = len(tokens & target_keywords)
+                    if overlap > 0:
+                        ranked_kw_candidates.append((overlap, u))
+            ranked_kw_candidates.sort(key=lambda item: item[0], reverse=True)
 
+        keyword_candidates = [u for _, u in ranked_kw_candidates[:60]]
         candidates = list({u1, u2} | neighbors_1 | neighbors_2 | set(keyword_candidates))
+
+        sim_cache = {}
+
+        def get_sim(a: str, b: str) -> float:
+            key = (a, b) if a <= b else (b, a)
+            if key not in sim_cache:
+                sim_cache[key] = self._pair_similarity(a, b)
+            return sim_cache[key]
 
         adj = {u: [] for u in candidates}
         m_neighbors = 10
@@ -414,15 +477,14 @@ class RecommenderSystem:
             for j, v in enumerate(candidates):
                 if i == j:
                     continue
-                s = self._pair_similarity(u, v)
-                sims.append((s, v))
+                sims.append((get_sim(u, v), v))
             sims.sort(key=lambda x: x[0], reverse=True)
             for s, v in sims[:m_neighbors]:
                 cost = max(0.01, 1.0 - s)
                 adj[u].append((v, cost))
 
         if all(v != u2 for v, _ in adj[u1]):
-            direct_sim = self._pair_similarity(u1, u2)
+            direct_sim = get_sim(u1, u2)
             adj[u1].append((u2, max(0.01, 1.0 - direct_sim)))
 
         dist = {u1: 0.0}
