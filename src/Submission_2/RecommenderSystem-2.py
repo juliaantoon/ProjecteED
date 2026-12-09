@@ -381,5 +381,5 @@ class RecommenderSystem:
             prompt = self._prompts_cache[idx]
             if prompt and prompt != "None":
                 prompts.append(prompt)
-
-        return prompts
+                
+        return prompts   
