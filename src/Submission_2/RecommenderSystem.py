@@ -16,16 +16,16 @@ import heapq
 from collections import defaultdict
 
 # Parametros de configuracion
-K_GRAPH = 18
+K_GRAPH = 20
 COST_MODE = "linear"
-HOP_COST = 0.62
-DUP_PENALTY = 0.40
-LEN_PENALTY = 0.02
+HOP_COST = 0.55
+DUP_PENALTY = 0.45
+LEN_PENALTY = 0.015
 SYMMETRIC = True
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
-K_STORED = 18
+K_STORED = 20
 PRECOMPUTED_TOPK = 10
 
 STOP_WORDS = {
@@ -72,6 +72,7 @@ class RecommenderSystem:
         self._prompts_cache = []
         self._words_cache = []
         self._wlen = []
+        self._word_to_idxs = defaultdict(list)
         self._dim_buckets = defaultdict(list)
         self._graph = None
         self._neighbors = None
@@ -127,12 +128,16 @@ class RecommenderSystem:
         self._norm_img_vecs = [None] * n
         self._prompts_cache = [""] * n
         self._words_cache = [frozenset() for _ in range(n)]
+        self._word_to_idxs.clear()
         self._dim_buckets.clear()
 
         for i, key in enumerate(self._keys):
             prompt_str = self._get_prompt_by_idx(i)
             self._prompts_cache[i] = prompt_str
-            self._words_cache[i] = frozenset(self._extract_words(prompt_str))
+            wset = frozenset(self._extract_words(prompt_str))
+            self._words_cache[i] = wset
+            for w in wset:
+                self._word_to_idxs[w].append(i)
 
             raw_vec = self.vectors[key].get("image_embedding")
             if not raw_vec:
@@ -316,7 +321,7 @@ class RecommenderSystem:
 
         return ""
 
-    def _jaccard_step(self, w_a, w_b):
+    def _word_similarity(self, w_a, w_b):
         if not w_a or not w_b:
             return 0.0
         inter = len(w_a & w_b)
@@ -324,42 +329,81 @@ class RecommenderSystem:
             return 0.0
         return inter / len(w_a | w_b)
 
+    def _heuristic(self, idx_words, goal_words):
+        if not goal_words:
+            return 0.0
+        if not idx_words:
+            return 0.35
+        overlap = len(idx_words & goal_words) / len(goal_words)
+        return 0.35 * (1.0 - overlap)
+
+    def _lexical_bridges(self, node_idx, goal_words, limit=4):
+        n_words = self._words_cache[node_idx]
+        if not n_words and not goal_words:
+            return []
+        cand_counts = defaultdict(int)
+        for w in (n_words | goal_words):
+            for c_idx in self._word_to_idxs.get(w, ()):
+                if c_idx != node_idx and self._prompts_cache[c_idx]:
+                    cand_counts[c_idx] += 1
+        if not cand_counts:
+            return []
+        best = heapq.nlargest(limit, cand_counts.keys(), key=lambda c: cand_counts[c])
+        bridges = []
+        for b_idx in best:
+            w_sim = self._word_similarity(n_words, self._words_cache[b_idx])
+            g_sim = self._word_similarity(self._words_cache[b_idx], goal_words)
+            cost = max(0.25, HOP_COST + 0.45 * (1.0 - 0.5 * (w_sim + g_sim)))
+            bridges.append((b_idx, cost))
+        return bridges
+
     def _shortest_path(self, start_idx, goal_idx):
         INF = float("inf")
-        dist = {start_idx: 0.0}
+        g_score = {start_idx: 0.0}
         prev = {}
-        pq = [(0.0, start_idx)]
-        graph = self._graph
         words = self._words_cache
         wlen = self._wlen
         goal_words = words[goal_idx]
+        start_h = self._heuristic(words[start_idx], goal_words)
+        open_heap = [(start_h, 0.0, start_idx)]
+        graph = self._graph
+        closed = set()
+        expanded = 0
 
-        while pq:
-            d, u = heapq.heappop(pq)
+        while open_heap and expanded < 2500:
+            _, d, u = heapq.heappop(open_heap)
             if u == goal_idx:
                 break
-            if d > dist.get(u, INF):
+            if u in closed or d > g_score.get(u, INF):
                 continue
+            closed.add(u)
+            expanded += 1
 
             u_words = words[u]
-            for v, w in graph[u]:
+            adj_list = list(graph[u])
+            if expanded <= 40:
+                adj_list.extend(self._lexical_bridges(u, goal_words, limit=3))
+
+            for v, w in adj_list:
+                if v in closed or v == start_idx:
+                    continue
                 if v == goal_idx:
                     nd = d + w
                 else:
                     v_words = words[v]
-                    step_jacc = self._jaccard_step(u_words, v_words)
-                    goal_jacc = self._jaccard_step(v_words, goal_words)
-                    grad_bonus = 0.10 * step_jacc + 0.14 * goal_jacc
-                    len_pen = wlen[v] * LEN_PENALTY
-                    dup_pen = DUP_PENALTY if v_words == u_words else 0.0
-                    nd = d + max(0.05, w - grad_bonus + len_pen + dup_pen)
+                    step_sim = self._word_similarity(u_words, v_words)
+                    goal_sim = self._word_similarity(v_words, goal_words)
+                    bonus = 0.14 * step_sim + 0.16 * goal_sim
+                    pen = wlen[v] * LEN_PENALTY + (DUP_PENALTY if v_words == u_words else 0.0)
+                    nd = d + max(0.05, w - bonus + pen)
 
-                if nd < dist.get(v, INF):
-                    dist[v] = nd
+                if nd < g_score.get(v, INF):
+                    g_score[v] = nd
                     prev[v] = u
-                    heapq.heappush(pq, (nd, v))
+                    f_score = nd + self._heuristic(words[v], goal_words)
+                    heapq.heappush(open_heap, (f_score, nd, v))
 
-        if goal_idx not in dist:
+        if goal_idx not in prev:
             return None
 
         path = [goal_idx]
