@@ -16,12 +16,12 @@ import heapq
 from collections import defaultdict
 
 # Parametros de configuracion
-K_GRAPH = 18
-COST_MODE = "linear"
+K_GRAPH = 30
+COST_MODE = "squared"
 HOP_COST = 0.65
 DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
-SYMMETRIC = True
+SYMMETRIC = False
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
@@ -340,7 +340,7 @@ class RecommenderSystem:
                 else:
                     p = pen.get(v)
                     if p is None:
-                        p = len(words[v] & endpoint_words) * DUP_PENALTY + wlen[v] * LEN_PENALTY
+                        p = len(words[v] & endpoint_words) - DUP_PENALTY + wlen[v] * LEN_PENALTY
                         pen[v] = p
                     nd = d + w + p
 
