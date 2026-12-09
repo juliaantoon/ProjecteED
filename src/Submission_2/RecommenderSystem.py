@@ -18,9 +18,9 @@ from collections import defaultdict
 # Parametros de configuracion
 K_GRAPH = 18
 COST_MODE = "linear"
-HOP_COST = 0.65
+HOP_COST = 0.60
 DUP_PENALTY = 0.40
-LEN_PENALTY = 0.025
+LEN_PENALTY = 0.020
 SYMMETRIC = True
 
 N_TOP_DIMS = 12
