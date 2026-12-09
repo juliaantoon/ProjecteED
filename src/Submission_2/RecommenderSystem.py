@@ -16,16 +16,16 @@ import heapq
 from collections import defaultdict
 
 # Parametros de configuracion
-K_GRAPH = 18
+K_GRAPH = 24
 COST_MODE = "linear"
-HOP_COST = 0.60
-DUP_PENALTY = 0.40
-LEN_PENALTY = 0.020
+HOP_COST = 0.58
+DUP_PENALTY = 0.42
+LEN_PENALTY = 0.018
 SYMMETRIC = True
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
-K_STORED = 18
+K_STORED = 24
 PRECOMPUTED_TOPK = 10
 
 STOP_WORDS = {
