@@ -18,9 +18,9 @@ from collections import defaultdict
 # Parametros de configuracion
 K_GRAPH = 24
 COST_MODE = "linear"
-HOP_COST = 0.58
-DUP_PENALTY = 0.42
-LEN_PENALTY = 0.018
+HOP_COST = 0.55
+DUP_PENALTY = 0.40
+LEN_PENALTY = 0.02
 SYMMETRIC = True
 
 N_TOP_DIMS = 12
@@ -316,6 +316,54 @@ class RecommenderSystem:
 
         return ""
 
+    def _bridge_three_step_path(self, start_idx, goal_idx):
+        ga = dict(self._graph[start_idx])
+        gb = dict(self._graph[goal_idx])
+        start_words = self._words_cache[start_idx]
+        goal_words = self._words_cache[goal_idx]
+        end_words = start_words | goal_words
+        start_prompt = self._prompts_cache[start_idx]
+        goal_prompt = self._prompts_cache[goal_idx]
+
+        candidates = set(ga.keys()) | set(gb.keys())
+        best = None
+
+        for m in candidates:
+            if m == start_idx or m == goal_idx:
+                continue
+            mid_prompt = self._prompts_cache[m]
+            if not mid_prompt or mid_prompt == "None":
+                continue
+            if mid_prompt == start_prompt or mid_prompt == goal_prompt:
+                continue
+
+            wa = ga.get(m)
+            wb = gb.get(m)
+            if wa is not None and wb is not None:
+                graph_term = wa + wb
+            else:
+                va = self._norm_img_vecs[start_idx]
+                vb = self._norm_img_vecs[goal_idx]
+                vm = self._norm_img_vecs[m]
+                if va is None or vb is None or vm is None:
+                    continue
+                sim_a = max(0.0, self._dot_normalized(va, vm))
+                sim_b = max(0.0, self._dot_normalized(vm, vb))
+                graph_term = (1.0 - sim_a) + (1.0 - sim_b) + 2.0 * HOP_COST
+
+            mid_words = self._words_cache[m]
+            overlap_a = len(mid_words & start_words)
+            overlap_b = len(mid_words & goal_words)
+            overlap_both = len(mid_words & start_words & goal_words)
+            extra_dup = len(mid_words & end_words)
+            bridge_bonus = 0.25 * min(overlap_a, 2) + 0.25 * min(overlap_b, 2) + 0.35 * overlap_both
+
+            score = graph_term + 0.30 * extra_dup + self._wlen[m] * LEN_PENALTY - bridge_bonus
+            if best is None or score < best[0]:
+                best = (score, m)
+
+        return [start_idx, best[1], goal_idx] if best else None
+
     def _shortest_path(self, start_idx, goal_idx):
         INF = float("inf")
         dist = {start_idx: 0.0}
@@ -358,21 +406,6 @@ class RecommenderSystem:
         path.reverse()
         return path
 
-    def _two_hop_path(self, a, b):
-        ga = dict(self._graph[a])
-        gb = dict(self._graph[b])
-        ends = self._words_cache[a] | self._words_cache[b]
-        best = None
-        for m, wa in ga.items():
-            wb = gb.get(m)
-            if wb is None or m == a or m == b:
-                continue
-            p = len(self._words_cache[m] & ends) - DUP_PENALTY + self._wlen[m] * LEN_PENALTY
-            c = wa + wb + p
-            if best is None or c < best[0]:
-                best = (c, m)
-        return [a, best[1], b] if best else None
-
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
             self.preprocess()
@@ -387,7 +420,7 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        path_indices = self._two_hop_path(start_idx, goal_idx) or self._shortest_path(start_idx, goal_idx)
+        path_indices = self._bridge_three_step_path(start_idx, goal_idx) or self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
@@ -395,6 +428,7 @@ class RecommenderSystem:
         for idx in path_indices:
             prompt = self._prompts_cache[idx]
             if prompt and prompt != "None":
-                prompts.append(prompt)
+                if not prompts or prompts[-1] != prompt:
+                    prompts.append(prompt)
 
         return prompts
