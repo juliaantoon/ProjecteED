@@ -17,11 +17,12 @@ from collections import defaultdict
 from operator import mul
 
 # Parametros de configuracion
-K_GRAPH = 16
+# Parametros de configuracion
+K_GRAPH = 18
 COST_MODE = "linear"
-HOP_COST = 1.15
-DUP_PENALTY = 0.55
-LEN_PENALTY = 0.04
+HOP_COST = 0.85
+DUP_PENALTY = 0.65
+LEN_PENALTY = 0.03
 SYMMETRIC = True
 
 N_TOP_DIMS = 12
