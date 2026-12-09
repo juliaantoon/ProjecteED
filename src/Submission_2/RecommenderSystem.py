@@ -66,31 +66,35 @@ class RecommenderSystem:
         self._uuids = []
         self._uuid_to_idx = {}
         self._norm_img_vecs = {}
+        self._norm_img_items = []
         self._norm_txt_vecs = {}
         self._prompt_tokens = {}
         self._attempted_metadata_load = set()
         self._preprocessed = False
 
         if vectors_path:
-            with open(vectors_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                if (
-                    "vectors" in data
-                    and isinstance(data["vectors"], dict)
-                    and len(data) <= 3
-                ):
-                    self.vectors = data["vectors"]
-                else:
-                    self.vectors = data
-            elif isinstance(data, list):
-                parsed = {}
-                for item in data:
-                    if isinstance(item, dict):
-                        uid = item.get("uuid") or item.get("id")
-                        if uid is not None:
-                            parsed[str(uid)] = item
-                self.vectors = parsed
+            try:
+                with open(vectors_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    if (
+                        "vectors" in data
+                        and isinstance(data["vectors"], dict)
+                        and len(data) <= 3
+                    ):
+                        self.vectors = data["vectors"]
+                    else:
+                        self.vectors = data
+                elif isinstance(data, list):
+                    parsed = {}
+                    for item in data:
+                        if isinstance(item, dict):
+                            uid = item.get("uuid") or item.get("id")
+                            if uid is not None:
+                                parsed[str(uid)] = item
+                    self.vectors = parsed
+            except Exception:
+                self.vectors = {}
 
     @staticmethod
     def _extract_img_vec(entry):
@@ -159,6 +163,7 @@ class RecommenderSystem:
             if prompt:
                 self._prompt_tokens[uuid] = self._extract_keywords(prompt)
 
+        self._norm_img_items = list(self._norm_img_vecs.items())
         self._preprocessed = True
 
     @staticmethod
@@ -303,7 +308,7 @@ class RecommenderSystem:
         if self._preprocessed:
             scored = [
                 (dot(query_vec, cand_vec), cand_uuid)
-                for cand_uuid, cand_vec in self._norm_img_vecs.items()
+                for cand_uuid, cand_vec in self._norm_img_items
                 if cand_uuid != resolved_uuid
             ]
         else:
@@ -433,8 +438,8 @@ class RecommenderSystem:
             kw_2 = self._prompt_tokens.get(u2) or self._extract_keywords(prompt_2)
             target_keywords = kw_1 | kw_2
 
-            neighbors_1 = set(self.find_similar_images(u1, k=25).images)
-            neighbors_2 = set(self.find_similar_images(u2, k=25).images)
+            neighbors_1 = set(self.find_similar_images(u1, k=20).images)
+            neighbors_2 = set(self.find_similar_images(u2, k=20).images)
 
             ranked_kw_candidates = []
             if target_keywords and self._prompt_tokens:
@@ -445,7 +450,7 @@ class RecommenderSystem:
                             ranked_kw_candidates.append((overlap, u))
                 ranked_kw_candidates.sort(key=lambda item: item[0], reverse=True)
 
-            keyword_candidates = [u for _, u in ranked_kw_candidates[:50]]
+            keyword_candidates = [u for _, u in ranked_kw_candidates[:40]]
             candidates = list({u1, u2} | neighbors_1 | neighbors_2 | set(keyword_candidates))
 
             sim_cache = {}
@@ -457,7 +462,7 @@ class RecommenderSystem:
                 return sim_cache[key]
 
             adj = {u: [] for u in candidates}
-            m_neighbors = 10
+            m_neighbors = 8
 
             for i, u in enumerate(candidates):
                 sims = []
@@ -528,11 +533,14 @@ class RecommenderSystem:
 
             return prompts
         except Exception:
-            p1 = self._get_prompt(uuid_1)
-            p2 = self._get_prompt(uuid_2)
-            out = []
-            if p1:
-                out.append(p1)
-            if p2 and p2 != p1:
-                out.append(p2)
-            return out
+            try:
+                p1 = self._get_prompt(uuid_1)
+                p2 = self._get_prompt(uuid_2)
+                out = []
+                if p1:
+                    out.append(p1)
+                if p2 and p2 != p1:
+                    out.append(p2)
+                return out
+            except Exception:
+                return []
