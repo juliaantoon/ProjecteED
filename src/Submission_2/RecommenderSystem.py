@@ -340,7 +340,7 @@ class RecommenderSystem:
                 else:
                     p = pen.get(v)
                     if p is None:
-                        p = len(words[v] & endpoint_words) - DUP_PENALTY + wlen[v] * LEN_PENALTY
+                        p = len(words[v] & endpoint_words) * DUP_PENALTY + wlen[v] * LEN_PENALTY
                         pen[v] = p
                     nd = d + w + p
 
