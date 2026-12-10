@@ -26,7 +26,7 @@ SYMMETRIC = True
 P3_MODE = "mid"
 N_MID = 2
 W_TXT = 0.0
-N_MID_CANDIDATES = 450
+N_MID_CANDIDATES = 600
 W_MIN = 1.0
 W_SUM = 0.1
 REPRO_K = 10
@@ -414,6 +414,7 @@ class RecommenderSystem:
         va, vb = vecs[a], vecs[b]
         ta, tb = txts[a], txts[b]
 
+        # si la preseleccio no dona cap resultat, es recorren totes
         for candidates in (self._mid_candidates(a, b), range(len(vecs))):
             best = None
             for m in candidates:
@@ -440,20 +441,14 @@ class RecommenderSystem:
         if mid is None:
             return None
         path = [a, mid, b]
-        used.add(self._prompts_cache[mid])
-
-        # Alterna un pont cap a 'a' i un altre cap a 'b' si N_MID >= 2
-        for step in range(N_MID - 1):
-            if step % 2 == 0:
-                nxt = self._best_between(a, mid, used)
-                if nxt is not None:
-                    path.insert(1, nxt)
-                    used.add(self._prompts_cache[nxt])
-            else:
-                nxt = self._best_between(mid, b, used)
-                if nxt is not None:
-                    path.insert(len(path) - 1, nxt)
-                    used.add(self._prompts_cache[nxt])
+        cur = mid
+        for _ in range(N_MID - 1):
+            used.add(self._prompts_cache[cur])
+            nxt = self._best_between(cur, b, used)
+            if nxt is None:
+                break
+            path.insert(len(path) - 1, nxt)
+            cur = nxt
         return path
 
     def _build_repro_graph(self):
