@@ -13,15 +13,26 @@ import json
 import math
 import re
 import heapq
+from operator import mul
 from collections import defaultdict
 
 # Parametros de configuracion
 K_GRAPH = 18
 COST_MODE = "linear"
-HOP_COST = 0.68
-DUP_PENALTY = 0.45
+HOP_COST = 0.65
+DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
+P3_MODE = "mid"
+N_MID = 2            
+W_TXT = 0.0         
+N_MID_CANDIDATES = 600
+W_MIN = 1.0
+W_SUM = 0.1
+C_W_IMG = 2.0
+C_W_TXT = 1.0
+C_W_X1 = 1.0
+C_W_X2 = 1.0
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
@@ -69,6 +80,7 @@ class RecommenderSystem:
         self._uuid_to_idx = {}
         self._idx_to_uuid = {}
         self._norm_img_vecs = []
+        self._norm_txt_vecs = []
         self._prompts_cache = []
         self._words_cache = []
         self._wlen = []
@@ -83,6 +95,11 @@ class RecommenderSystem:
         if not text or text == "None":
             return set()
         return {w for w in _WORD_RE.findall(text.lower()) if w not in STOP_WORDS}
+
+    @staticmethod
+    def _top_dims_signed(vec, n_dims=N_TOP_DIMS):
+        indexed = [(abs(val), idx, 1 if val >= 0.0 else -1) for idx, val in enumerate(vec)]
+        return [(idx, sign) for _, idx, sign in heapq.nlargest(n_dims, indexed)]
 
     def _register_id_mappings(self):
         if self.image_id is None:
@@ -125,6 +142,7 @@ class RecommenderSystem:
             return
 
         self._norm_img_vecs = [None] * n
+        self._norm_txt_vecs = [None] * n
         self._prompts_cache = [""] * n
         self._words_cache = [frozenset() for _ in range(n)]
         self._dim_buckets.clear()
@@ -134,11 +152,18 @@ class RecommenderSystem:
             self._prompts_cache[i] = prompt_str
             self._words_cache[i] = frozenset(self._extract_words(prompt_str))
 
+            raw_txt = self.vectors[key].get("text_embedding")
+            if raw_txt:
+                tn = math.sqrt(sum(map(mul, raw_txt, raw_txt)))
+                if tn > 0.0:
+                    inv_tn = 1.0 / tn
+                    self._norm_txt_vecs[i] = tuple(x * inv_tn for x in raw_txt)
+
             raw_vec = self.vectors[key].get("image_embedding")
             if not raw_vec:
                 continue
 
-            norm = math.sqrt(sum(x * x for x in raw_vec))
+            norm = math.sqrt(sum(map(mul, raw_vec, raw_vec)))
             if norm > 0.0:
                 inv_norm = 1.0 / norm
                 norm_vec = tuple(x * inv_norm for x in raw_vec)
@@ -147,9 +172,7 @@ class RecommenderSystem:
 
             self._norm_img_vecs[i] = norm_vec
 
-            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(norm_vec)), key=lambda d: abs(norm_vec[d]))
-            for d in top_dims:
-                sign = 1 if norm_vec[d] >= 0.0 else -1
+            for d, sign in self._top_dims_signed(norm_vec):
                 self._dim_buckets[(d, sign)].append(i)
 
         self._wlen = [len(w) for w in self._words_cache]
@@ -161,16 +184,16 @@ class RecommenderSystem:
     def cosine_similarity(vec_a, vec_b):
         if not vec_a or not vec_b:
             return 0.0
-        dot = sum(a * b for a, b in zip(vec_a, vec_b))
-        norm_a = math.sqrt(sum(a * a for a in vec_a))
-        norm_b = math.sqrt(sum(b * b for b in vec_b))
+        dot = sum(map(mul, vec_a, vec_b))
+        norm_a = math.sqrt(sum(map(mul, vec_a, vec_a)))
+        norm_b = math.sqrt(sum(map(mul, vec_b, vec_b)))
         if norm_a and norm_b:
             return dot / (norm_a * norm_b)
         return 0.0
 
     @staticmethod
     def _dot_normalized(v1, v2):
-        return sum(a * b for a, b in zip(v1, v2))
+        return sum(map(mul, v1, v2))
 
     def _build_neighbors(self):
         if self._neighbors is not None:
@@ -181,28 +204,28 @@ class RecommenderSystem:
         self._topk = {}
         vecs = self._norm_img_vecs
         k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
+        dot_fn = self._dot_normalized
+        buckets = self._dim_buckets
 
         for i in range(n):
             v_i = vecs[i]
             if v_i is None:
                 continue
 
-            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(v_i)), key=lambda d: abs(v_i[d]))
             cand_counts = defaultdict(int)
-            for d in top_dims:
-                sign = 1 if v_i[d] >= 0.0 else -1
-                for c in self._dim_buckets.get((d, sign), ()):
+            for d, sign in self._top_dims_signed(v_i):
+                for c in buckets.get((d, sign), ()):
                     if c != i:
                         cand_counts[c] += 1
 
             if len(cand_counts) >= k_store:
-                candidates = heapq.nlargest(N_CANDIDATES, cand_counts.keys(), key=lambda c: cand_counts[c])
+                candidates = heapq.nlargest(N_CANDIDATES, cand_counts.keys(), key=cand_counts.__getitem__)
             else:
                 candidates = [j for j in range(n) if j != i]
 
             nbrs = heapq.nlargest(
                 k_store,
-                ((self._dot_normalized(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
+                ((dot_fn(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
                 key=lambda x: x[0]
             )
             self._neighbors[i] = nbrs
@@ -240,21 +263,20 @@ class RecommenderSystem:
             gallery.images = self._ids_from_indexes(pre[:k], use_image_id_format)
             return gallery
 
-        top_q_dims = heapq.nlargest(14, range(len(q_vec)), key=lambda d: abs(q_vec[d]))
         candidate_counts = defaultdict(int)
-        for d in top_q_dims:
-            sign = 1 if q_vec[d] >= 0.0 else -1
+        for d, sign in self._top_dims_signed(q_vec, 14):
             for cand_idx in self._dim_buckets.get((d, sign), ()):
                 if cand_idx != q_idx:
                     candidate_counts[cand_idx] += 1
 
         if len(candidate_counts) >= k:
-            candidates = heapq.nlargest(450, candidate_counts.keys(), key=lambda idx: candidate_counts[idx])
+            candidates = heapq.nlargest(450, candidate_counts.keys(), key=candidate_counts.__getitem__)
         else:
             candidates = [i for i in range(len(self._keys)) if i != q_idx]
 
         vecs = self._norm_img_vecs
-        scored = [(self._dot_normalized(q_vec, vecs[c_idx]), c_idx) for c_idx in candidates if vecs[c_idx] is not None]
+        dot_fn = self._dot_normalized
+        scored = [(dot_fn(q_vec, vecs[c_idx]), c_idx) for c_idx in candidates if vecs[c_idx] is not None]
         top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
@@ -316,14 +338,6 @@ class RecommenderSystem:
 
         return ""
 
-    def _jaccard_step(self, w_a, w_b):
-        if not w_a or not w_b:
-            return 0.0
-        inter = len(w_a & w_b)
-        if inter == 0:
-            return 0.0
-        return inter / len(w_a | w_b)
-
     def _shortest_path(self, start_idx, goal_idx):
         INF = float("inf")
         dist = {start_idx: 0.0}
@@ -332,7 +346,8 @@ class RecommenderSystem:
         graph = self._graph
         words = self._words_cache
         wlen = self._wlen
-        goal_words = words[goal_idx]
+        endpoint_words = words[start_idx] | words[goal_idx]
+        pen = {}
 
         while pq:
             d, u = heapq.heappop(pq)
@@ -341,20 +356,15 @@ class RecommenderSystem:
             if d > dist.get(u, INF):
                 continue
 
-            u_words = words[u]
             for v, w in graph[u]:
-                if v == start_idx:
-                    continue
                 if v == goal_idx:
                     nd = d + w
                 else:
-                    v_words = words[v]
-                    step_jacc = self._jaccard_step(u_words, v_words)
-                    goal_jacc = self._jaccard_step(v_words, goal_words)
-                    grad_bonus = 0.08 * step_jacc + 0.12 * goal_jacc
-                    len_pen = wlen[v] * LEN_PENALTY
-                    dup_pen = DUP_PENALTY if v_words == u_words else 0.0
-                    nd = d + max(0.05, w - grad_bonus + len_pen + dup_pen)
+                    p = pen.get(v)
+                    if p is None:
+                        p = len(words[v] & endpoint_words) - DUP_PENALTY + wlen[v] * LEN_PENALTY
+                        pen[v] = p
+                    nd = d + w + p
 
                 if nd < dist.get(v, INF):
                     dist[v] = nd
@@ -368,6 +378,74 @@ class RecommenderSystem:
         while path[-1] != start_idx:
             path.append(prev[path[-1]])
         path.reverse()
+        return path
+
+    def _two_hop_path(self, a, b):
+        ga = dict(self._graph[a])
+        gb = dict(self._graph[b])
+        ends = self._words_cache[a] | self._words_cache[b]
+        best = None
+        for m, wa in ga.items():
+            wb = gb.get(m)
+            if wb is None or m == a or m == b:
+                continue
+            p = len(self._words_cache[m] & ends) - DUP_PENALTY + self._wlen[m] * LEN_PENALTY
+            c = wa + wb + p
+            if best is None or c < best[0]:
+                best = (c, m)
+        return [a, best[1], b] if best else None
+
+    def _mid_candidates(self, a, b):
+        """Preseleccio amb els buckets, per no recorrer totes les imatges."""
+        va, vb = self._norm_img_vecs[a], self._norm_img_vecs[b]
+        v_mid = [x + y for x, y in zip(va, vb)]
+        counts = defaultdict(int)
+        for vec, n_dims in ((v_mid, 48), (va, 14), (vb, 14)):
+            for key in self._top_dims_signed(vec, n_dims):
+                for c in self._dim_buckets.get(key, ()):
+                    counts[c] += 1
+        return heapq.nlargest(N_MID_CANDIDATES, counts, key=counts.__getitem__)
+
+    def _best_between(self, a, b, used):
+        vecs = self._norm_img_vecs
+        txts = self._norm_txt_vecs
+        prompts = self._prompts_cache
+        dot_fn = self._dot_normalized
+        va, vb = vecs[a], vecs[b]
+        ta, tb = txts[a], txts[b]
+
+        # si la preseleccio no dona cap resultat, es recorren totes
+        for candidates in (self._mid_candidates(a, b), range(len(vecs))):
+            best = None
+            for m in candidates:
+                vm = vecs[m]
+                if vm is None or not prompts[m] or prompts[m] in used:
+                    continue
+                sa = dot_fn(va, vm)
+                sb = dot_fn(vb, vm)
+                if W_TXT and ta and tb and txts[m]:
+                    sa += W_TXT * dot_fn(ta, txts[m])
+                    sb += W_TXT * dot_fn(tb, txts[m])
+                s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
+                if best is None or s > best[0]:
+                    best = (s, m)
+            if best is not None:
+                return best[1]
+        return None
+
+    def _mid_path(self, a, b):
+        if self._norm_img_vecs[a] is None or self._norm_img_vecs[b] is None:
+            return None
+        used = {self._prompts_cache[a], self._prompts_cache[b]}
+        mid = self._best_between(a, b, used)
+        if mid is None:
+            return None
+        path = [a, mid, b]
+        if N_MID >= 2:
+            used.add(self._prompts_cache[mid])
+            second = self._best_between(mid, b, used)
+            if second is not None:
+                path.insert(2, second)
         return path
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
@@ -384,7 +462,9 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        path_indices = self._shortest_path(start_idx, goal_idx)
+        path_indices = self._mid_path(start_idx, goal_idx)
+        if path_indices is None:
+            path_indices = self._two_hop_path(start_idx, goal_idx) or self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = [start_idx, goal_idx]
 
@@ -392,7 +472,6 @@ class RecommenderSystem:
         for idx in path_indices:
             prompt = self._prompts_cache[idx]
             if prompt and prompt != "None":
-                if not prompts or prompts[-1] != prompt:
-                    prompts.append(prompt)
+                prompts.append(prompt)
 
         return prompts
