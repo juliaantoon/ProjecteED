@@ -24,15 +24,14 @@ DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "mid"
-N_MID = 2          
-W_TXT = 0.0         
+N_MID = 2
+W_TXT = 0.0
 N_MID_CANDIDATES = 600
 W_MIN = 1.0
 W_SUM = 0.1
-C_W_IMG = 2.0
-C_W_TXT = 1.0
-C_W_X1 = 1.0
-C_W_X2 = 1.0
+REPRO_K = 10
+REPRO_SYM = True
+REPRO_COST = "linear"
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
@@ -86,6 +85,7 @@ class RecommenderSystem:
         self._wlen = []
         self._dim_buckets = defaultdict(list)
         self._graph = None
+        self._repro_graph = None
         self._neighbors = None
         self._topk = {}
         self._preprocessed = False
@@ -451,6 +451,55 @@ class RecommenderSystem:
             cur = nxt
         return path
 
+    def _build_repro_graph(self):
+        if self._repro_graph is not None:
+            return
+        n = len(self._keys)
+        g = [dict() for _ in range(n)]
+        for i in range(n):
+            for sim, j in self._neighbors[i][:REPRO_K]:
+                if REPRO_COST == "linear":
+                    w = 1.0 - sim
+                elif REPRO_COST == "inverse":
+                    w = 1.0 / max(sim, 1e-6)
+                elif REPRO_COST == "squared":
+                    w = (1.0 - sim) ** 2
+                elif REPRO_COST == "hops":
+                    w = 1.0
+                else:
+                    w = 1.0 + 1e-3 * (1.0 - sim)
+                if j not in g[i] or w < g[i][j]:
+                    g[i][j] = w
+                if REPRO_SYM and (i not in g[j] or w < g[j][i]):
+                    g[j][i] = w
+        self._repro_graph = g
+
+    def _repro_path(self, s, t):
+        self._build_repro_graph()
+        g = self._repro_graph
+        dist = {s: 0.0}
+        prev = {}
+        pq = [(0.0, s)]
+        while pq:
+            d, u = heapq.heappop(pq)
+            if u == t:
+                break
+            if d > dist.get(u, float("inf")):
+                continue
+            for v, w in g[u].items():
+                nd = d + w
+                if nd < dist.get(v, float("inf")):
+                    dist[v] = nd
+                    prev[v] = u
+                    heapq.heappush(pq, (nd, v))
+        if t not in dist:
+            return None
+        path = [t]
+        while path[-1] != s:
+            path.append(prev[path[-1]])
+        path.reverse()
+        return path
+
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
             self.preprocess()
@@ -465,7 +514,11 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        path_indices = self._mid_path(start_idx, goal_idx)
+        path_indices = None
+        if P3_MODE == "repro":
+            path_indices = self._repro_path(start_idx, goal_idx)
+        if path_indices is None:
+            path_indices = self._mid_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = self._two_hop_path(start_idx, goal_idx) or self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
