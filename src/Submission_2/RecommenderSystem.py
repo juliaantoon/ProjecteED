@@ -13,6 +13,8 @@ import json
 import math
 import re
 import heapq
+from array import array
+from operator import mul
 from collections import defaultdict
 
 # Parametros de configuracion
@@ -22,9 +24,13 @@ HOP_COST = 0.65
 DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
-P3_MODE = "mid"
+P3_MODE = "consensus"
 W_MIN = 1.0
 W_SUM = 0.1
+C_W_IMG = 2.0
+C_W_TXT = 1.0
+C_W_X1 = 1.0
+C_W_X2 = 1.0
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
@@ -72,6 +78,7 @@ class RecommenderSystem:
         self._uuid_to_idx = {}
         self._idx_to_uuid = {}
         self._norm_img_vecs = []
+        self._norm_txt_vecs = []
         self._prompts_cache = []
         self._words_cache = []
         self._wlen = []
@@ -128,6 +135,7 @@ class RecommenderSystem:
             return
 
         self._norm_img_vecs = [None] * n
+        self._norm_txt_vecs = [None] * n
         self._prompts_cache = [""] * n
         self._words_cache = [frozenset() for _ in range(n)]
         self._dim_buckets.clear()
@@ -136,6 +144,12 @@ class RecommenderSystem:
             prompt_str = self._get_prompt_by_idx(i)
             self._prompts_cache[i] = prompt_str
             self._words_cache[i] = frozenset(self._extract_words(prompt_str))
+
+            raw_txt = self.vectors[key].get("text_embedding")
+            if raw_txt:
+                tn = math.sqrt(sum(x * x for x in raw_txt))
+                if tn > 0.0:
+                    self._norm_txt_vecs[i] = array('f', [x / tn for x in raw_txt])
 
             raw_vec = self.vectors[key].get("image_embedding")
             if not raw_vec:
@@ -397,6 +411,69 @@ class RecommenderSystem:
                 best = (s, m)
         return [a, best[1], b] if best else None
 
+    def _consensus_path(self, a, b):
+        I = self._norm_img_vecs
+        T = self._norm_txt_vecs
+        ia, ib = I[a], I[b]
+        if ia is None or ib is None:
+            return None
+        prompts = self._prompts_cache
+        used = {prompts[a], prompts[b]}
+        valid = [
+            m for m in range(len(I))
+            if m != a and m != b and I[m] is not None and prompts[m] and prompts[m] not in used
+        ]
+        if not valid:
+            return None
+
+        ta, tb = T[a], T[b]
+        crit = []
+
+        s_img = {}
+        for m in valid:
+            x = sum(map(mul, ia, I[m]))
+            y = sum(map(mul, ib, I[m]))
+            s_img[m] = W_MIN * min(x, y) + W_SUM * (x + y)
+        crit.append((C_W_IMG, s_img))
+
+        if ta is not None and tb is not None:
+            s_txt = {}
+            for m in valid:
+                tm = T[m]
+                if tm is not None:
+                    x = sum(map(mul, ta, tm))
+                    y = sum(map(mul, tb, tm))
+                    s_txt[m] = min(x, y) + W_SUM * (x + y)
+            crit.append((C_W_TXT, s_txt))
+
+        s_x1 = {}
+        for m in valid:
+            tm = T[m]
+            if tm is not None:
+                x = sum(map(mul, ia, tm))
+                y = sum(map(mul, ib, tm))
+                s_x1[m] = min(x, y) + W_SUM * (x + y)
+        crit.append((C_W_X1, s_x1))
+
+        if ta is not None and tb is not None:
+            s_x2 = {}
+            for m in valid:
+                x = sum(map(mul, ta, I[m]))
+                y = sum(map(mul, tb, I[m]))
+                s_x2[m] = min(x, y) + W_SUM * (x + y)
+            crit.append((C_W_X2, s_x2))
+
+        n_valid = len(valid)
+        total = {m: 0.0 for m in valid}
+        for w, sc in crit:
+            order = sorted(sc, key=sc.__getitem__, reverse=True)
+            ranks = {m: r for r, m in enumerate(order)}
+            for m in valid:
+                total[m] += w * ranks.get(m, n_valid)
+
+        best = min(valid, key=lambda m: (total[m], -s_img[m]))
+        return [a, best, b]
+
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
             self.preprocess()
@@ -412,7 +489,14 @@ class RecommenderSystem:
             return [p] if p else []
 
         path_indices = None
-        if P3_MODE == "mid":
+        try:
+            if P3_MODE == "consensus":
+                path_indices = self._consensus_path(start_idx, goal_idx)
+            elif P3_MODE == "mid":
+                path_indices = self._mid_path(start_idx, goal_idx)
+        except Exception:
+            path_indices = None
+        if path_indices is None and P3_MODE != "graph":
             path_indices = self._mid_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = self._two_hop_path(start_idx, goal_idx) or self._shortest_path(start_idx, goal_idx)
