@@ -70,47 +70,35 @@ class SearchMetadata:
         self._cached_count = -1
         self._dims_cache = None
 
-        uuids_list = self._get_uuids_source()
-        if uuids_list:
-            self._sync_cache(uuids_list)
-            self._get_cached_field("get_prompt", uuids_list)
-
-    def _get_uuids_source(self):
-        """Retorna una llista d'UUIDs disponibles a ImageData."""
-        images_dict = getattr(self._image_data, "_images", None)
-        if isinstance(images_dict, dict):
-            return list(images_dict.keys())
-        return None
-
-    def _sync_cache(self, uuids_list: list) -> None:
+    def _sync_cache(self, images_dict: dict) -> None:
         """Manté la memòria cau sincronitzada amb el nombre d'imatges d'ImageData."""
-        n = len(uuids_list)
+        n = len(images_dict)
         if n != self._cached_count:
             self._field_cache.clear()
             self._dims_cache = None
             self._cached_count = n
 
-    def _get_cached_field(self, nom_getter: str, uuids_list: list):
+    def _get_cached_field(self, nom_getter: str, images_dict: dict):
         """
         Prepara i retorna (uuids, valors, text_unit, offsets) d'un camp.
         - uuids/valors: només les imatges amb valor (sense None).
         - text_unit: tots els valors units amb un separador.
         - offsets: posició d'inici de cada valor dins de text_unit
-                   (None si algun valor conté el separador: cal fer servir el bucle clàssic).
+          (None si algun valor conté el separador: cal fer servir el bucle clàssic).
         """
         cached = self._field_cache.get(nom_getter)
         if cached is not None:
             return cached
 
         getter = getattr(self._image_data, nom_getter, None)
-        if not callable(getter):
+        if getter is None:
             return None
 
         uuids = []
         valors = []
-        for uuid in uuids_list:
+        for uuid in images_dict:
             valor = getter(uuid)
-            if valor is not None and str(valor) != "None":
+            if valor is not None and valor != "None":
                 uuids.append(uuid)
                 valors.append(str(valor))
 
@@ -132,36 +120,32 @@ class SearchMetadata:
         """Busca una subcadena en un camp de metadades i retorna els UUID coincidents."""
         llista_uuids = []
 
+        # Comprova que ImageData i el terme de cerca estiguin disponibles.
         if self._image_data is None or sub is None:
             return llista_uuids
 
+        images_dict = getattr(self._image_data, "_images", None)
+        if not images_dict:
+            return llista_uuids
+
+        self._sync_cache(images_dict)
         sub_str = str(sub)
-        images = getattr(self._image_data, "_images", None)
-        cached = self._field_cache.get(nom_getter)
-       
-        if cached is None or images is None or len(images) != self._cached_count:
-            uuids_list = self._get_uuids_source()
-            if not uuids_list:
-                return llista_uuids
-            self._sync_cache(uuids_list)
-            cached = self._get_cached_field(nom_getter, uuids_list)
+        cached = self._get_cached_field(nom_getter, images_dict)
         if cached is None:
             return llista_uuids
 
         uuids, valors, text_unit, offsets = cached
 
+        # Subcadena buida: coincideix amb tots els valors (igual que str.find).
         if sub_str == "":
             return list(uuids)
 
+        # Camí ràpid: una sola cerca contínua en C sobre el text unit.
         if offsets is not None and _SEP not in sub_str:
             n = len(uuids)
             find = text_unit.find
             pos = find(sub_str)
-            limit = n // 20
             while pos != -1:
-                if len(llista_uuids) > limit:
-                    
-                    return [u for u, v in zip(uuids, valors) if sub_str in v]
                 i = bisect_right(offsets, pos) - 1
                 llista_uuids.append(uuids[i])
                 if i + 1 >= n:
@@ -169,6 +153,7 @@ class SearchMetadata:
                 pos = find(sub_str, offsets[i + 1])
             return llista_uuids
 
+        # Camí de reserva: bucle clàssic.
         for uuid, valor_str in zip(uuids, valors):
             if valor_str.find(sub_str) != -1:
                 llista_uuids.append(uuid)
@@ -211,30 +196,31 @@ class SearchMetadata:
         """Busca imatges que tenen les dimensions indicades."""
         llista_uuids = []
 
+        # Comprova que les dimensions i ImageData estiguin disponibles.
         if self._image_data is None or width is None or height is None:
             return llista_uuids
 
+        # Converteix les dimensions a nombres enters.
         try:
             w_val, h_val = int(width), int(height)
         except (TypeError, ValueError):
             return llista_uuids
 
-        uuids_list = self._get_uuids_source()
-        if not uuids_list:
+        images_dict = getattr(self._image_data, "_images", None)
+        if not images_dict:
             return llista_uuids
 
-        self._sync_cache(uuids_list)
+        self._sync_cache(images_dict)
         if self._dims_cache is None:
             dims_entries = []
-            get_dims = getattr(self._image_data, "get_dimensions", None)
-            if callable(get_dims):
-                for uuid in uuids_list:
-                    dims = get_dims(uuid)
-                    if dims is not None:
-                        dims_entries.append((uuid, tuple(dims)))
+            for uuid in images_dict:
+                dims = self._image_data.get_dimensions(uuid)
+                if dims is not None:
+                    dims_entries.append((uuid, tuple(dims)))
             self._dims_cache = dims_entries
 
         target = (w_val, h_val)
+        # Compara les dimensions de cada imatge amb les dimensions indicades.
         for uuid, dims_tuple in self._dims_cache:
             if dims_tuple == target:
                 llista_uuids.append(uuid)
@@ -246,6 +232,7 @@ class SearchMetadata:
         if list1 is None or list2 is None:
             return []
 
+        # Conserva els elements comuns sense repetir-los.
         en_list2 = set(list2)
         vistos = set()
         resultat = []
@@ -265,6 +252,7 @@ class SearchMetadata:
         l1 = list1 if list1 is not None else []
         l2 = list2 if list2 is not None else []
 
+        # Combina les dues llistes i elimina els elements repetits.
         vistos = set()
         resultat = []
 
