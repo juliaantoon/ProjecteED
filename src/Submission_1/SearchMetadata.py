@@ -57,7 +57,7 @@ from bisect import bisect_right
 
 import cfg
 
-_SEP = "\x00"  # Separador entre valors; no pot aparèixer dins d'una subcadena vàlida.
+_SEP = "\x00"  
 
 
 class SearchMetadata:
@@ -69,6 +69,11 @@ class SearchMetadata:
         self._field_cache = {}
         self._cached_count = -1
         self._dims_cache = None
+
+        uuids_list = self._get_uuids_source()
+        if uuids_list:
+            self._sync_cache(uuids_list)
+            self._get_cached_field("get_prompt", uuids_list)
 
     def _get_uuids_source(self):
         """Retorna una llista d'UUIDs disponibles a ImageData."""
@@ -130,13 +135,16 @@ class SearchMetadata:
         if self._image_data is None or sub is None:
             return llista_uuids
 
-        uuids_list = self._get_uuids_source()
-        if not uuids_list:
-            return llista_uuids
-
-        self._sync_cache(uuids_list)
         sub_str = str(sub)
-        cached = self._get_cached_field(nom_getter, uuids_list)
+        images = getattr(self._image_data, "_images", None)
+        cached = self._field_cache.get(nom_getter)
+       
+        if cached is None or images is None or len(images) != self._cached_count:
+            uuids_list = self._get_uuids_source()
+            if not uuids_list:
+                return llista_uuids
+            self._sync_cache(uuids_list)
+            cached = self._get_cached_field(nom_getter, uuids_list)
         if cached is None:
             return llista_uuids
 
@@ -149,7 +157,11 @@ class SearchMetadata:
             n = len(uuids)
             find = text_unit.find
             pos = find(sub_str)
+            limit = n // 20
             while pos != -1:
+                if len(llista_uuids) > limit:
+                    
+                    return [u for u, v in zip(uuids, valors) if sub_str in v]
                 i = bisect_right(offsets, pos) - 1
                 llista_uuids.append(uuids[i])
                 if i + 1 >= n:

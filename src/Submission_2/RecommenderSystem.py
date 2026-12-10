@@ -24,11 +24,8 @@ DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "mid"
-N_MID = 3            
-W_TXT = 0.0          
+N_MID = 3           
 N_MID_CANDIDATES = 600
-W_MIN = 1.0
-W_SUM = 0.1
 C_W_IMG = 2.0
 C_W_TXT = 1.0
 C_W_X1 = 1.0
@@ -395,38 +392,25 @@ class RecommenderSystem:
                 best = (c, m)
         return [a, best[1], b] if best else None
 
-    def _mid_candidates(self, a, b):
-        """Preseleccio amb els buckets, per no recorrer totes les imatges."""
-        va, vb = self._norm_img_vecs[a], self._norm_img_vecs[b]
-        v_mid = [x + y for x, y in zip(va, vb)]
-        counts = defaultdict(int)
-        for vec, n_dims in ((v_mid, 48), (va, 14), (vb, 14)):
-            for key in self._top_dims_signed(vec, n_dims):
-                for c in self._dim_buckets.get(key, ()):
-                    counts[c] += 1
-        return heapq.nlargest(N_MID_CANDIDATES, counts, key=counts.__getitem__)
-
-    def _best_between(self, a, b, used):
+    def _closest_to(self, target, used):
+        """Imatge mes propera a un vector objectiu, sense repetir prompts."""
         vecs = self._norm_img_vecs
-        txts = self._norm_txt_vecs
         prompts = self._prompts_cache
         dot_fn = self._dot_normalized
-        va, vb = vecs[a], vecs[b]
-        ta, tb = txts[a], txts[b]
 
-        # si la preseleccio no dona cap resultat, es recorren totes
-        for candidates in (self._mid_candidates(a, b), range(len(vecs))):
+        counts = defaultdict(int)
+        for key in self._top_dims_signed(target, 48):
+            for c in self._dim_buckets.get(key, ()):
+                counts[c] += 1
+        short = heapq.nlargest(N_MID_CANDIDATES, counts, key=counts.__getitem__)
+
+        for candidates in (short, range(len(vecs))):
             best = None
             for m in candidates:
                 vm = vecs[m]
                 if vm is None or not prompts[m] or prompts[m] in used:
                     continue
-                sa = dot_fn(va, vm)
-                sb = dot_fn(vb, vm)
-                if W_TXT and ta and tb and txts[m]:
-                    sa += W_TXT * dot_fn(ta, txts[m])
-                    sb += W_TXT * dot_fn(tb, txts[m])
-                s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
+                s = dot_fn(target, vm)
                 if best is None or s > best[0]:
                     best = (s, m)
             if best is not None:
@@ -434,24 +418,22 @@ class RecommenderSystem:
         return None
 
     def _mid_path(self, a, b):
-        if self._norm_img_vecs[a] is None or self._norm_img_vecs[b] is None:
+        """Punts repartits uniformement entre les dues imatges."""
+        va, vb = self._norm_img_vecs[a], self._norm_img_vecs[b]
+        if va is None or vb is None:
             return None
         used = {self._prompts_cache[a], self._prompts_cache[b]}
-        mid = self._best_between(a, b, used)
-        if mid is None:
-            return None
-        path = [a, mid, b]
-        if N_MID >= 2:
-            used.add(self._prompts_cache[mid])
-            second = self._best_between(mid, b, used)
-            if second is not None:
-                path.insert(2, second)
-                used.add(self._prompts_cache[second])
-        if N_MID >= 3:
-            third = self._best_between(a, mid, used)
-            if third is not None:
-                path.insert(1, third)
-        return path
+        path = [a]
+        for i in range(1, N_MID + 1):
+            t = i / (N_MID + 1)
+            target = [(1 - t) * x + t * y for x, y in zip(va, vb)]
+            norm = math.sqrt(sum(map(mul, target, target))) or 1.0
+            m = self._closest_to([x / norm for x in target], used)
+            if m is not None:
+                path.append(m)
+                used.add(self._prompts_cache[m])
+        path.append(b)
+        return path if len(path) > 2 else None
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
