@@ -23,7 +23,8 @@ DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "mid"
-W_OVERLAP = 0.25
+W_MIN = 1.0
+W_SUM = 0.1
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
@@ -380,8 +381,6 @@ class RecommenderSystem:
         va, vb = vecs[a], vecs[b]
         if va is None or vb is None:
             return None
-        words = self._words_cache
-        wa_set, wb_set = words[a], words[b]
         used = {self._prompts_cache[a], self._prompts_cache[b]}
         best = None
         for m in range(len(vecs)):
@@ -393,13 +392,7 @@ class RecommenderSystem:
                 continue
             sa = self._dot_normalized(va, vm)
             sb = self._dot_normalized(vb, vm)
-            s = min(sa, sb) + 0.1 * (sa + sb)
-            if W_OVERLAP > 0.0:
-                wm = words[m]
-                if wm:
-                    oa = len(wm & wa_set) / len(wm | wa_set) if wa_set else 0.0
-                    ob = len(wm & wb_set) / len(wm | wb_set) if wb_set else 0.0
-                    s += W_OVERLAP * (oa + ob)
+            s = W_MIN * min(sa, sb) + W_SUM * (sa + sb)
             if best is None or s > best[0]:
                 best = (s, m)
         return [a, best[1], b] if best else None
