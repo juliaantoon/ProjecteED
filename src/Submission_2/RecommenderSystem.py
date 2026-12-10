@@ -23,7 +23,7 @@ HOP_COST = 0.65
 DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
-P3_MODE = "step"
+P3_MODE = "mid"
 N_MID = 1
 W_MIN = 1.0
 W_SUM = 0.1
@@ -415,62 +415,6 @@ class RecommenderSystem:
                 best = (s, m)
         return [a, best[1], b] if best else None
 
-    def _step_path(self, a, b):
-        vecs = self._norm_img_vecs
-        va, vb = vecs[a], vecs[b]
-        if va is None or vb is None:
-            return None
-
-        prompts = self._prompts_cache
-        pa, pb = prompts[a], prompts[b]
-        dot_fn = self._dot_normalized
-        n = len(vecs)
-
-        cand_set = {c for _, c in (self._neighbors[a] or ())}
-        cand_set.update(c for _, c in (self._neighbors[b] or ()))
-        cand_set.update(range(0, n, 2))
-        cand_set.discard(a)
-        cand_set.discard(b)
-
-        candidates = []
-        seen_prompts = {pa, pb}
-        for m in cand_set:
-            vm = vecs[m]
-            pm = prompts[m]
-            if vm is None or not pm or pm in seen_prompts:
-                continue
-            sa = dot_fn(va, vm)
-            sb = dot_fn(vb, vm)
-            candidates.append((sa, sb, m, vm, pm))
-
-        if not candidates:
-            return None
-
-        best_m1 = None
-        for sa, sb, m, vm, pm in candidates:
-            score_1 = 0.65 * sa + 0.35 * sb + 0.15 * min(sa, sb)
-            if best_m1 is None or score_1 > best_m1[0]:
-                best_m1 = (score_1, m, vm, pm)
-
-        if best_m1 is None:
-            return None
-
-        _, m1, vm1, pm1 = best_m1
-
-        best_m2 = None
-        for sa, sb, m, vm, pm in candidates:
-            if m == m1 or pm == pm1:
-                continue
-            s_m1 = dot_fn(vm1, vm)
-            score_2 = 0.65 * sb + 0.35 * s_m1 + 0.15 * min(s_m1, sb)
-            if best_m2 is None or score_2 > best_m2[0]:
-                best_m2 = (score_2, m)
-
-        if best_m2 is None:
-            return [a, m1, b]
-
-        return [a, m1, best_m2[1], b]
-
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
             self.preprocess()
@@ -485,11 +429,7 @@ class RecommenderSystem:
             p = self._prompts_cache[start_idx]
             return [p] if p else []
 
-        path_indices = None
-        if P3_MODE == "step":
-            path_indices = self._step_path(start_idx, goal_idx)
-        if path_indices is None:
-            path_indices = self._mid_path(start_idx, goal_idx)
+        path_indices = self._mid_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = self._two_hop_path(start_idx, goal_idx) or self._shortest_path(start_idx, goal_idx)
         if path_indices is None:
