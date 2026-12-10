@@ -28,8 +28,6 @@ P3_MODE = "mid"
 N_MID = 1
 W_MIN = 1.0
 W_SUM = 0.1
-W_TXT_MID = 0.08
-W_KW_MID = 0.05
 C_W_IMG = 2.0
 C_W_TXT = 1.0
 C_W_X1 = 1.0
@@ -398,16 +396,10 @@ class RecommenderSystem:
 
     def _mid_path(self, a, b):
         vecs = self._norm_img_vecs
-        txts = self._norm_txt_vecs
-        words_list = self._words_cache
-        prompts = self._prompts_cache
-
         va, vb = vecs[a], vecs[b]
         if va is None or vb is None:
             return None
-
-        ta, tb = txts[a], txts[b]
-        wa, wb = words_list[a], words_list[b]
+        prompts = self._prompts_cache
         used = {prompts[a], prompts[b]}
         dot_fn = self._dot_normalized
         scored = []
@@ -418,23 +410,9 @@ class RecommenderSystem:
             pm = prompts[m]
             if not pm:
                 continue
-
             sa = dot_fn(va, vm)
             sb = dot_fn(vb, vm)
             s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
-
-            tm = txts[m]
-            if tm is not None and ta is not None and tb is not None:
-                sta = dot_fn(ta, tm)
-                stb = dot_fn(tb, tm)
-                s += W_TXT_MID * ((sta if sta < stb else stb) + 0.1 * (sta + stb))
-
-            wm = words_list[m]
-            if wm and (wa or wb):
-                ov_a = (len(wm & wa) / len(wa)) if wa else 0.0
-                ov_b = (len(wm & wb) / len(wb)) if wb else 0.0
-                s += W_KW_MID * (ov_a + ov_b)
-
             scored.append((s, sa - sb, m))
 
         if not scored:
