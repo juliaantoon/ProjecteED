@@ -25,10 +25,9 @@ DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "mid"
+N_MID = 5         
 W_MIN = 1.0
 W_SUM = 0.1
-W_TXT = 0.15
-W_KW = 0.08
 C_W_IMG = 2.0
 C_W_TXT = 1.0
 C_W_X1 = 1.0
@@ -149,16 +148,15 @@ class RecommenderSystem:
 
             raw_txt = self.vectors[key].get("text_embedding")
             if raw_txt:
-                tn = math.sqrt(sum(map(mul, raw_txt, raw_txt)))
+                tn = math.sqrt(sum(x * x for x in raw_txt))
                 if tn > 0.0:
-                    inv_tn = 1.0 / tn
-                    self._norm_txt_vecs[i] = tuple(x * inv_tn for x in raw_txt)
+                    self._norm_txt_vecs[i] = array('f', [x / tn for x in raw_txt])
 
             raw_vec = self.vectors[key].get("image_embedding")
             if not raw_vec:
                 continue
 
-            norm = math.sqrt(sum(map(mul, raw_vec, raw_vec)))
+            norm = math.sqrt(sum(x * x for x in raw_vec))
             if norm > 0.0:
                 inv_norm = 1.0 / norm
                 norm_vec = tuple(x * inv_norm for x in raw_vec)
@@ -181,16 +179,16 @@ class RecommenderSystem:
     def cosine_similarity(vec_a, vec_b):
         if not vec_a or not vec_b:
             return 0.0
-        dot = sum(map(mul, vec_a, vec_b))
-        norm_a = math.sqrt(sum(map(mul, vec_a, vec_a)))
-        norm_b = math.sqrt(sum(map(mul, vec_b, vec_b)))
+        dot = sum(a * b for a, b in zip(vec_a, vec_b))
+        norm_a = math.sqrt(sum(a * a for a in vec_a))
+        norm_b = math.sqrt(sum(b * b for b in vec_b))
         if norm_a and norm_b:
             return dot / (norm_a * norm_b)
         return 0.0
 
     @staticmethod
     def _dot_normalized(v1, v2):
-        return sum(map(mul, v1, v2))
+        return sum(a * b for a, b in zip(v1, v2))
 
     def _build_neighbors(self):
         if self._neighbors is not None:
@@ -201,7 +199,6 @@ class RecommenderSystem:
         self._topk = {}
         vecs = self._norm_img_vecs
         k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
-        dot_fn = self._dot_normalized
 
         for i in range(n):
             v_i = vecs[i]
@@ -223,7 +220,7 @@ class RecommenderSystem:
 
             nbrs = heapq.nlargest(
                 k_store,
-                ((dot_fn(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
+                ((self._dot_normalized(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
                 key=lambda x: x[0]
             )
             self._neighbors[i] = nbrs
@@ -275,8 +272,7 @@ class RecommenderSystem:
             candidates = [i for i in range(len(self._keys)) if i != q_idx]
 
         vecs = self._norm_img_vecs
-        dot_fn = self._dot_normalized
-        scored = [(dot_fn(q_vec, vecs[c_idx]), c_idx) for c_idx in candidates if vecs[c_idx] is not None]
+        scored = [(self._dot_normalized(q_vec, vecs[c_idx]), c_idx) for c_idx in candidates if vecs[c_idx] is not None]
         top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
         gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
@@ -397,50 +393,41 @@ class RecommenderSystem:
 
     def _mid_path(self, a, b):
         vecs = self._norm_img_vecs
-        txts = self._norm_txt_vecs
-        words_list = self._words_cache
-        prompts = self._prompts_cache
-
         va, vb = vecs[a], vecs[b]
         if va is None or vb is None:
             return None
-
-        ta, tb = txts[a], txts[b]
-        wa, wb = words_list[a], words_list[b]
-        union_ab = wa | wb
+        prompts = self._prompts_cache
         used = {prompts[a], prompts[b]}
-
-        dot_fn = self._dot_normalized
-        best = None
-
+        scored = []
         for m in range(len(vecs)):
             vm = vecs[m]
             if vm is None or m == a or m == b:
                 continue
             pm = prompts[m]
-            if not pm or pm in used:
+            if not pm:
                 continue
+            sa = self._dot_normalized(va, vm)
+            sb = self._dot_normalized(vb, vm)
+            s = W_MIN * min(sa, sb) + W_SUM * (sa + sb)
+            scored.append((s, sa - sb, m))
+        if not scored:
+            return None
+        scored.sort(key=lambda x: -x[0])
 
-            sa = dot_fn(va, vm)
-            sb = dot_fn(vb, vm)
-            score = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
-
-            tm = txts[m]
-            if tm is not None and ta is not None and tb is not None:
-                sta = dot_fn(ta, tm)
-                stb = dot_fn(tb, tm)
-                score += W_TXT * ((sta if sta < stb else stb) + 0.1 * (sta + stb))
-
-            if union_ab and words_list[m]:
-                wm = words_list[m]
-                ov_a = len(wm & wa) / len(wa) if wa else 0.0
-                ov_b = len(wm & wb) / len(wb) if wb else 0.0
-                score += W_KW * (ov_a + ov_b)
-
-            if best is None or score > best[0]:
-                best = (score, m)
-
-        return [a, best[1], b] if best else None
+        chosen = []
+        for s, d, m in scored:
+            pm = prompts[m]
+            if pm in used:
+                continue
+            used.add(pm)
+            chosen.append((d, m))
+            if len(chosen) >= max(1, N_MID):
+                break
+        if not chosen:
+            return None
+        # orden: de lo mas cercano a A hacia lo mas cercano a B
+        chosen.sort(key=lambda x: -x[0])
+        return [a] + [m for _, m in chosen] + [b]
 
     def _consensus_path(self, a, b):
         I = self._norm_img_vecs
