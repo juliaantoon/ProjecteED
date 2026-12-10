@@ -398,9 +398,13 @@ class RecommenderSystem:
         va, vb = vecs[a], vecs[b]
         if va is None or vb is None:
             return None
+
         prompts = self._prompts_cache
+        words_cache = self._words_cache
+        target_words = words_cache[a] | words_cache[b]
         used = {prompts[a], prompts[b]}
         dot_fn = self._dot_normalized
+
         best = None
         for m, vm in enumerate(vecs):
             if vm is None or m == a or m == b:
@@ -408,11 +412,16 @@ class RecommenderSystem:
             pm = prompts[m]
             if not pm or pm in used:
                 continue
+
             sa = dot_fn(va, vm)
             sb = dot_fn(vb, vm)
             s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
-            if best is None or s > best[0]:
-                best = (s, m)
+            overlap = len(words_cache[m] & target_words) if target_words else 0
+            key_score = (s, overlap, sa + sb)
+
+            if best is None or key_score > best[0]:
+                best = (key_score, m)
+
         return [a, best[1], b] if best else None
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
