@@ -24,7 +24,7 @@ DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "mid"
-N_MID = 2            
+N_MID = 3            
 W_TXT = 0.0         
 N_MID_CANDIDATES = 600
 W_MIN = 1.0
@@ -441,11 +441,14 @@ class RecommenderSystem:
         if mid is None:
             return None
         path = [a, mid, b]
-        if N_MID >= 2:
-            used.add(self._prompts_cache[mid])
-            second = self._best_between(mid, b, used)
-            if second is not None:
-                path.insert(2, second)
+        cur = mid
+        for _ in range(N_MID - 1):
+            used.add(self._prompts_cache[cur])
+            nxt = self._best_between(cur, b, used)
+            if nxt is None:
+                break
+            path.insert(len(path) - 1, nxt)
+            cur = nxt
         return path
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
