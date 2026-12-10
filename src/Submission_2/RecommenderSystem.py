@@ -1,546 +1,426 @@
+# -*- coding: utf-8 -*-
 """
-RecommenderSystem.py - Student Template for Image Recommendation System
+RecommenderSystem.py
 
-This class implements the recommendation system for Phase 2 and Phase 3 of the project.
-It uses CLIP embeddings to find similar images and generate transition paths.
+Sistema de recomendacion de imagenes para las fases 2 y 3.
+Utiliza embeddings CLIP para encontrar imagenes similares
+y generar caminos de transicion.
 
-IMPORTANT NOTES FOR STUDENTS:
-- Fill in the methods below with your own implementation
-- Keep the method signatures exactly as shown (parameters and return types)
-- You can add helper methods if needed
-- The cosine_similarity function is provided for your convenience
-
-
-Phases:
-- Phase 2: find_similar_images() - Find k most similar images
-- Phase 3: find_transition_prompts() - Find path connecting two images
+Fase 2: find_similar_images()
+Fase 3: find_transition_prompts()
 """
-
-from collections import deque
-import heapq
 import json
 import math
-from operator import mul
 import re
+import heapq
+from collections import defaultdict
 
-from Gallery import Gallery
+# Parametros de configuracion
+K_GRAPH = 18
+COST_MODE = "linear"
+HOP_COST = 0.65
+DUP_PENALTY = 0.40
+LEN_PENALTY = 0.025
+SYMMETRIC = True
+P3_MODE = "mid"
 
+N_TOP_DIMS = 12
+N_CANDIDATES = 400
+K_STORED = 18
+PRECOMPUTED_TOPK = 10
 
-_STOPWORDS = {
-    "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for",
-    "of", "with", "by", "from", "as", "is", "are", "was", "were", "be",
-    "been", "being", "it", "its", "this", "that", "these", "those", "into",
-    "over", "under", "above", "below", "up", "down", "out", "off", "no",
-    "not", "so", "very", "just", "than", "then", "there", "here", "all",
-    "some", "any", "each", "every", "both", "few", "more", "most", "other",
-    "such", "only", "own", "same", "can", "will", "would", "could", "should",
-    "has", "have", "had", "do", "does", "did", "what", "which", "who",
-    "whom", "when", "where", "why", "how", "about", "after", "before",
-    "between", "through", "during", "without", "again", "once",
+STOP_WORDS = {
+    'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
+    'with', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had',
+    'do', 'does', 'did', 'will', 'would', 'should', 'could', 'may', 'might', 'must',
+    'can', 'that', 'this', 'it', 'as', 'from', 'up', 'about', 'out', 'if', 'so',
+    'than', 'no', 'not', 'only', 'own', 'such', 'too', 'very', 'just'
 }
+
+_WORD_RE = re.compile(r'\b[a-z]+\b')
+
+
+class Gallery:
+    """Clase para devolver los resultados de busqueda."""
+
+    def __init__(self, images=None):
+        self.images = list(images) if images is not None else []
+
+    def __len__(self):
+        return len(self.images)
+
+    def __str__(self):
+        return f"Gallery(imatges={len(self.images)})"
 
 
 class RecommenderSystem:
-    """
-    Recommender system for finding similar images and generating transition paths.
-
-    Attributes:
-        vectors_path: Path to the JSON file containing CLIP vectors
-    """
 
     def __init__(self, vectors_path: str, image_data=None, image_id=None):
-        """
-        Initialize the recommender system by loading CLIP vectors.
-
-        Args:
-            vectors_path: Path to JSON file with CLIP embeddings
-                         Format: {"uuid": {"image_embedding": [...], "text_embedding": [...]}, ...}
-            image_data: (Optional) ImageData instance from Phase 1 for metadata access
-            image_id: (Optional) ImageID instance from Phase 1 for UUID mapping
-        """
         self.vectors_path = vectors_path
         self.image_data = image_data
         self.image_id = image_id
-        self.vectors = {}
 
-        self._uuids = []
+        with open(vectors_path, "r", encoding="utf-8") as f:
+            raw_data = json.load(f)
+
+        self.vectors = raw_data["vectors"] if "vectors" in raw_data else raw_data
+
+        self._keys = []
+        self._key_to_idx = {}
         self._uuid_to_idx = {}
-        self._norm_img_vecs = {}
-        self._norm_img_items = []
-        self._norm_txt_vecs = {}
-        self._prompt_tokens = {}
-        self._attempted_metadata_load = set()
+        self._idx_to_uuid = {}
+        self._norm_img_vecs = []
+        self._prompts_cache = []
+        self._words_cache = []
+        self._wlen = []
+        self._dim_buckets = defaultdict(list)
+        self._graph = None
+        self._neighbors = None
+        self._topk = {}
         self._preprocessed = False
 
-        if vectors_path:
-            try:
-                with open(vectors_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    if (
-                        "vectors" in data
-                        and isinstance(data["vectors"], dict)
-                        and len(data) <= 3
-                    ):
-                        self.vectors = data["vectors"]
-                    else:
-                        self.vectors = data
-                elif isinstance(data, list):
-                    parsed = {}
-                    for item in data:
-                        if isinstance(item, dict):
-                            uid = item.get("uuid") or item.get("id")
-                            if uid is not None:
-                                parsed[str(uid)] = item
-                    self.vectors = parsed
-            except Exception:
-                self.vectors = {}
-
     @staticmethod
-    def _extract_img_vec(entry):
-        if not isinstance(entry, dict):
+    def _extract_words(text: str) -> set:
+        if not text or text == "None":
+            return set()
+        return {w for w in _WORD_RE.findall(text.lower()) if w not in STOP_WORDS}
+
+    def _register_id_mappings(self):
+        if self.image_id is None:
+            return
+        file_to_uuid = getattr(self.image_id, "_file_to_uuid", {})
+        for file_path, uid in file_to_uuid.items():
+            base_name = file_path.replace("\\", "/").split("/")[-1]
+            stem = base_name[:-4] if base_name.lower().endswith(".png") else base_name
+            idx = self._key_to_idx.get(stem)
+            if idx is not None:
+                uid_str = str(uid)
+                self._uuid_to_idx[uid_str] = idx
+                self._idx_to_uuid[idx] = uid_str
+
+    def _resolve_to_idx(self, identifier: str):
+        if identifier is None:
             return None
-        for key in ("image_embedding", "img_embedding", "image_vector", "embedding", "vector"):
-            val = entry.get(key)
-            if isinstance(val, list) and len(val) > 0:
-                return val
+        s = str(identifier)
+        idx = self._key_to_idx.get(s)
+        if idx is not None:
+            return idx
+        idx = self._uuid_to_idx.get(s)
+        if idx is not None:
+            return idx
+        if s.lower().endswith(".png"):
+            return self._key_to_idx.get(s[:-4])
         return None
-
-    @staticmethod
-    def _extract_txt_vec(entry):
-        if not isinstance(entry, dict):
-            return None
-        for key in ("text_embedding", "txt_embedding", "text_vector"):
-            val = entry.get(key)
-            if isinstance(val, list) and len(val) > 0:
-                return val
-        return None
-
-    @staticmethod
-    def _normalize_vector(vec):
-        if not vec:
-            return None
-        norm_sq = sum(map(mul, vec, vec))
-        if norm_sq <= 0.0:
-            return None
-        inv_norm = 1.0 / math.sqrt(norm_sq)
-        return [x * inv_norm for x in vec]
-
-    @staticmethod
-    def _dot(vec_a, vec_b):
-        return sum(map(mul, vec_a, vec_b))
 
     def preprocess(self):
-        """
-        Preprocess and prepare data structures for efficient queries.
+        if self._preprocessed:
+            return
 
-        This method is called once before running Phase 2/3 queries.
-        Use it to build indexes or prepare other data structures
-        that will speed up similarity computations.
-        """
-        self._uuids = list(self.vectors.keys())
-        self._uuid_to_idx = {u: idx for idx, u in enumerate(self._uuids)}
-        self._norm_img_vecs = {}
-        self._norm_txt_vecs = {}
-        self._prompt_tokens = {}
-        self._attempted_metadata_load = set()
+        self._keys = list(self.vectors.keys())
+        self._key_to_idx = {k: i for i, k in enumerate(self._keys)}
+        self._register_id_mappings()
 
-        for uuid, entry in self.vectors.items():
-            if not isinstance(entry, dict):
+        n = len(self._keys)
+        if n == 0:
+            self._preprocessed = True
+            return
+
+        self._norm_img_vecs = [None] * n
+        self._prompts_cache = [""] * n
+        self._words_cache = [frozenset() for _ in range(n)]
+        self._dim_buckets.clear()
+
+        for i, key in enumerate(self._keys):
+            prompt_str = self._get_prompt_by_idx(i)
+            self._prompts_cache[i] = prompt_str
+            self._words_cache[i] = frozenset(self._extract_words(prompt_str))
+
+            raw_vec = self.vectors[key].get("image_embedding")
+            if not raw_vec:
                 continue
-            img_emb = self._extract_img_vec(entry)
-            txt_emb = self._extract_txt_vec(entry)
 
-            norm_img = self._normalize_vector(img_emb)
-            if norm_img is not None:
-                self._norm_img_vecs[uuid] = norm_img
+            norm = math.sqrt(sum(x * x for x in raw_vec))
+            if norm > 0.0:
+                inv_norm = 1.0 / norm
+                norm_vec = tuple(x * inv_norm for x in raw_vec)
+            else:
+                norm_vec = tuple(0.0 for _ in raw_vec)
 
-            norm_txt = self._normalize_vector(txt_emb)
-            if norm_txt is not None:
-                self._norm_txt_vecs[uuid] = norm_txt
+            self._norm_img_vecs[i] = norm_vec
 
-            prompt = self._get_prompt(uuid)
-            if prompt:
-                self._prompt_tokens[uuid] = self._extract_keywords(prompt)
+            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(norm_vec)), key=lambda d: abs(norm_vec[d]))
+            for d in top_dims:
+                sign = 1 if norm_vec[d] >= 0.0 else -1
+                self._dim_buckets[(d, sign)].append(i)
 
-        self._norm_img_items = list(self._norm_img_vecs.items())
+        self._wlen = [len(w) for w in self._words_cache]
+        self._build_neighbors()
+        self._build_similarity_graph()
         self._preprocessed = True
 
     @staticmethod
     def cosine_similarity(vec_a, vec_b):
-        """
-        Compute cosine similarity between two vectors.
-
-        Cosine similarity measures the angle between vectors:
-- 1.0 = identical direction (very similar)
-- 0.0 = perpendicular (not related)
-- -1.0 = opposite direction (very different)
-
-        Args:
-            vec_a: First vector (list of floats)
-            vec_b: Second vector (list of floats)
-
-        Returns:
-            float: Cosine similarity score between -1.0 and 1.0
-
-        Formula:
-            similarity = (a · b) / (||a|| * ||b||)
-            where · is dot product and ||a|| is the magnitude (norm) of vector a
-
-        Implementation tips:
-- Handle edge cases: empty vectors, zero norms
-        """
         if not vec_a or not vec_b:
             return 0.0
-
-        dot = sum(map(mul, vec_a, vec_b))
-        norm_a_sq = sum(map(mul, vec_a, vec_a))
-        norm_b_sq = sum(map(mul, vec_b, vec_b))
-
-        if norm_a_sq <= 0.0 or norm_b_sq <= 0.0:
-            return 0.0
-
-        return dot / math.sqrt(norm_a_sq * norm_b_sq)
-
-    def _get_image_vector(self, uuid: str, normalized: bool = False):
-        if normalized and uuid in self._norm_img_vecs:
-            return self._norm_img_vecs[uuid]
-        entry = self.vectors.get(uuid)
-        vec = self._extract_img_vec(entry)
-        if not vec:
-            return None
-        return self._normalize_vector(vec) if normalized else vec
-
-    def _get_text_vector(self, uuid: str, normalized: bool = False):
-        if normalized and uuid in self._norm_txt_vecs:
-            return self._norm_txt_vecs[uuid]
-        entry = self.vectors.get(uuid)
-        vec = self._extract_txt_vec(entry)
-        if not vec:
-            return None
-        return self._normalize_vector(vec) if normalized else vec
-
-    def _resolve_uuid(self, identifier: str) -> str:
-        if not identifier:
-            return ""
-        s_id = str(identifier)
-        if s_id in self.vectors:
-            return s_id
-        if self.image_id is not None:
-            get_uuid_fn = getattr(self.image_id, "get_uuid", None)
-            if callable(get_uuid_fn):
-                mapped = get_uuid_fn(s_id)
-                if mapped and str(mapped) in self.vectors:
-                    return str(mapped)
-        return s_id
-
-    def _get_prompt(self, uuid: str) -> str:
-        resolved = self._resolve_uuid(uuid)
-        if self.image_data is not None:
-            get_prompt_fn = getattr(self.image_data, "get_prompt", None)
-            if callable(get_prompt_fn):
-                prompt = get_prompt_fn(resolved)
-                if (
-                    prompt is None
-                    and resolved not in self._attempted_metadata_load
-                    and hasattr(self.image_data, "load_metadata")
-                ):
-                    self._attempted_metadata_load.add(resolved)
-                    try:
-                        self.image_data.load_metadata(resolved)
-                        prompt = get_prompt_fn(resolved)
-                    except Exception:
-                        prompt = None
-                if prompt and str(prompt).strip() and str(prompt) != "None":
-                    return str(prompt).strip()
-        entry = self.vectors.get(resolved)
-        if isinstance(entry, dict):
-            for key in ("prompt", "text", "caption"):
-                val = entry.get(key)
-                if val and str(val).strip() and str(val) != "None":
-                    return str(val).strip()
-        return ""
+        dot = sum(a * b for a, b in zip(vec_a, vec_b))
+        norm_a = math.sqrt(sum(a * a for a in vec_a))
+        norm_b = math.sqrt(sum(b * b for b in vec_b))
+        if norm_a and norm_b:
+            return dot / (norm_a * norm_b)
+        return 0.0
 
     @staticmethod
-    def _extract_keywords(prompt: str) -> set:
-        if not prompt:
-            return set()
-        tokens = re.findall(r"[a-zA-Z0-9_]+", prompt.lower())
-        return {t for t in tokens if len(t) > 1 and t not in _STOPWORDS}
+    def _dot_normalized(v1, v2):
+        return sum(a * b for a, b in zip(v1, v2))
+
+    def _build_neighbors(self):
+        if self._neighbors is not None:
+            return
+
+        n = len(self._keys)
+        self._neighbors = [[] for _ in range(n)]
+        self._topk = {}
+        vecs = self._norm_img_vecs
+        k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
+
+        for i in range(n):
+            v_i = vecs[i]
+            if v_i is None:
+                continue
+
+            top_dims = heapq.nlargest(N_TOP_DIMS, range(len(v_i)), key=lambda d: abs(v_i[d]))
+            cand_counts = defaultdict(int)
+            for d in top_dims:
+                sign = 1 if v_i[d] >= 0.0 else -1
+                for c in self._dim_buckets.get((d, sign), ()):
+                    if c != i:
+                        cand_counts[c] += 1
+
+            if len(cand_counts) >= k_store:
+                candidates = heapq.nlargest(N_CANDIDATES, cand_counts.keys(), key=lambda c: cand_counts[c])
+            else:
+                candidates = [j for j in range(n) if j != i]
+
+            nbrs = heapq.nlargest(
+                k_store,
+                ((self._dot_normalized(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
+                key=lambda x: x[0]
+            )
+            self._neighbors[i] = nbrs
+            self._topk[i] = [c for _, c in nbrs[:PRECOMPUTED_TOPK]]
+
+    def _ids_from_indexes(self, idx_list, use_image_id_format):
+        result_ids = []
+        for idx in idx_list:
+            if use_image_id_format and idx in self._idx_to_uuid:
+                result_ids.append(self._idx_to_uuid[idx])
+            else:
+                result_ids.append(self._keys[idx])
+        return result_ids
 
     def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
-        """
-        Find k most similar images to a query image.
+        if not self._preprocessed:
+            self.preprocess()
 
-        PHASE 2: This is the main evaluation method for Phase 2.
-
-        Args:
-            query_uuid: UUID of the query image
-            k: Number of similar images to return (default 10)
-
-        Returns:
-            Gallery object with images field containing top-k similar UUIDs
-            ordered from most to least similar
-
-        Example:
-            system = RecommenderSystem("vectors.json")
-            system.preprocess()
-            gallery = system.find_similar_images("uuid_123", k=10)
-            print(gallery.images)  # ['uuid_45', 'uuid_67', ..., 'uuid_99']
-
-        Evaluation:
-- Metric: Recall@100 (your top-10 vs ground truth top-100)
-- Timing: Tested on 1,000 queries
-- Scoring: 25 pts for precision + 15 pts for speed
-        """
         gallery = Gallery()
-        resolved_uuid = self._resolve_uuid(query_uuid)
-        if k <= 0 or resolved_uuid not in self.vectors:
-            gallery.images = []
+        q_idx = self._resolve_to_idx(query_uuid)
+        if q_idx is None or k <= 0:
             return gallery
 
-        query_vec = self._get_image_vector(resolved_uuid, normalized=self._preprocessed)
-        if query_vec is None:
-            gallery.images = []
+        q_vec = self._norm_img_vecs[q_idx]
+        if q_vec is None:
             return gallery
 
-        dot = self._dot
-        if self._preprocessed:
-            scored = [
-                (dot(query_vec, cand_vec), cand_uuid)
-                for cand_uuid, cand_vec in self._norm_img_items
-                if cand_uuid != resolved_uuid
-            ]
-        else:
-            cos_sim = self.cosine_similarity
-            extract_img = self._extract_img_vec
-            scored = []
-            for cand_uuid, entry in self.vectors.items():
-                if cand_uuid == resolved_uuid:
-                    continue
-                cand_vec = extract_img(entry)
-                if not cand_vec:
-                    continue
-                scored.append((cos_sim(query_vec, cand_vec), cand_uuid))
-
-        top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
-        gallery.images = [uuid for _, uuid in top_k]
-        return gallery
-
-    def _pair_similarity(self, u: str, v: str) -> float:
-        img_u = self._get_image_vector(u, normalized=self._preprocessed)
-        img_v = self._get_image_vector(v, normalized=self._preprocessed)
-        if img_u is None or img_v is None:
-            return 0.0
-
-        img_sim = (
-            self._dot(img_u, img_v)
-            if self._preprocessed
-            else self.cosine_similarity(img_u, img_v)
+        use_image_id_format = (
+            str(query_uuid) in self._uuid_to_idx
+            and str(query_uuid) not in self._key_to_idx
         )
 
-        txt_u = self._get_text_vector(u, normalized=self._preprocessed)
-        txt_v = self._get_text_vector(v, normalized=self._preprocessed)
-        if txt_u is not None and txt_v is not None:
-            txt_sim = (
-                self._dot(txt_u, txt_v)
-                if self._preprocessed
-                else self.cosine_similarity(txt_u, txt_v)
-            )
-            sim = 0.75 * img_sim + 0.25 * txt_sim
+        pre = self._topk.get(q_idx)
+        if pre is not None and k <= len(pre):
+            gallery.images = self._ids_from_indexes(pre[:k], use_image_id_format)
+            return gallery
+
+        top_q_dims = heapq.nlargest(14, range(len(q_vec)), key=lambda d: abs(q_vec[d]))
+        candidate_counts = defaultdict(int)
+        for d in top_q_dims:
+            sign = 1 if q_vec[d] >= 0.0 else -1
+            for cand_idx in self._dim_buckets.get((d, sign), ()):
+                if cand_idx != q_idx:
+                    candidate_counts[cand_idx] += 1
+
+        if len(candidate_counts) >= k:
+            candidates = heapq.nlargest(450, candidate_counts.keys(), key=lambda idx: candidate_counts[idx])
         else:
-            sim = img_sim
+            candidates = [i for i in range(len(self._keys)) if i != q_idx]
 
-        kw_u = self._prompt_tokens.get(u)
-        kw_v = self._prompt_tokens.get(v)
-        if kw_u and kw_v:
-            inter = len(kw_u & kw_v)
-            union = len(kw_u | kw_v)
-            if union > 0:
-                sim += 0.1 * (inter / union)
+        vecs = self._norm_img_vecs
+        scored = [(self._dot_normalized(q_vec, vecs[c_idx]), c_idx) for c_idx in candidates if vecs[c_idx] is not None]
+        top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
+        gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
+        return gallery
 
-        return min(1.0, sim)
+    @staticmethod
+    def _edge_cost(sim: float):
+        if COST_MODE == "hops":
+            return 1.0
+        if COST_MODE == "squared":
+            return (1.0 - sim) ** 2 + 1e-4
+        if COST_MODE == "angular":
+            return math.acos(max(-1.0, min(1.0, sim))) + 1e-6
+        if COST_MODE == "inverse":
+            return 1.0 / max(sim, 1e-6)
+        return max(0.0, 1.0 - sim) + HOP_COST
+
+    def _build_similarity_graph(self):
+        if self._graph is not None:
+            return
+
+        n = len(self._keys)
+        edges = [dict() for _ in range(n)]
+        prompts = self._prompts_cache
+
+        for i in range(n):
+            valid_nbrs = [(sim, j) for sim, j in self._neighbors[i] if sim > 0.0 and prompts[j]]
+            for sim, j in valid_nbrs[:K_GRAPH]:
+                cost = self._edge_cost(sim)
+                if j not in edges[i] or cost < edges[i][j]:
+                    edges[i][j] = cost
+                if SYMMETRIC:
+                    if i not in edges[j] or cost < edges[j][i]:
+                        edges[j][i] = cost
+
+        self._graph = [list(e.items()) for e in edges]
+
+    def _get_prompt_by_idx(self, idx: int) -> str:
+        if self.image_data is None:
+            return ""
+
+        mapped_uuid = self._idx_to_uuid.get(idx)
+        if mapped_uuid:
+            p = self.image_data.get_prompt(mapped_uuid)
+            if p is not None and p != "None":
+                return p
+
+        key = self._keys[idx]
+        p = self.image_data.get_prompt(key)
+        if p is not None and p != "None":
+            return p
+
+        if self.image_id is not None:
+            for fname in (f"{key}.png", key):
+                uid = self.image_id.get_uuid(fname)
+                if uid:
+                    p = self.image_data.get_prompt(uid)
+                    if p is not None and p != "None":
+                        return p
+
+        return ""
+
+    def _shortest_path(self, start_idx, goal_idx):
+        INF = float("inf")
+        dist = {start_idx: 0.0}
+        prev = {}
+        pq = [(0.0, start_idx)]
+        graph = self._graph
+        words = self._words_cache
+        wlen = self._wlen
+        endpoint_words = words[start_idx] | words[goal_idx]
+        pen = {}
+
+        while pq:
+            d, u = heapq.heappop(pq)
+            if u == goal_idx:
+                break
+            if d > dist.get(u, INF):
+                continue
+
+            for v, w in graph[u]:
+                if v == goal_idx:
+                    nd = d + w
+                else:
+                    p = pen.get(v)
+                    if p is None:
+                        p = len(words[v] & endpoint_words) - DUP_PENALTY + wlen[v] * LEN_PENALTY
+                        pen[v] = p
+                    nd = d + w + p
+
+                if nd < dist.get(v, INF):
+                    dist[v] = nd
+                    prev[v] = u
+                    heapq.heappush(pq, (nd, v))
+
+        if goal_idx not in dist:
+            return None
+
+        path = [goal_idx]
+        while path[-1] != start_idx:
+            path.append(prev[path[-1]])
+        path.reverse()
+        return path
+
+    def _two_hop_path(self, a, b):
+        ga = dict(self._graph[a])
+        gb = dict(self._graph[b])
+        ends = self._words_cache[a] | self._words_cache[b]
+        best = None
+        for m, wa in ga.items():
+            wb = gb.get(m)
+            if wb is None or m == a or m == b:
+                continue
+            p = len(self._words_cache[m] & ends) - DUP_PENALTY + self._wlen[m] * LEN_PENALTY
+            c = wa + wb + p
+            if best is None or c < best[0]:
+                best = (c, m)
+        return [a, best[1], b] if best else None
+
+    def _mid_path(self, a, b):
+        vecs = self._norm_img_vecs
+        va, vb = vecs[a], vecs[b]
+        if va is None or vb is None:
+            return None
+        used = {self._prompts_cache[a], self._prompts_cache[b]}
+        best = None
+        for m in range(len(vecs)):
+            vm = vecs[m]
+            if vm is None or m == a or m == b:
+                continue
+            pm = self._prompts_cache[m]
+            if not pm or pm in used:
+                continue
+            sa = self._dot_normalized(va, vm)
+            sb = self._dot_normalized(vb, vm)
+            s = min(sa, sb) + 0.1 * (sa + sb)
+            if best is None or s > best[0]:
+                best = (s, m)
+        return [a, best[1], b] if best else None
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
-        """
-        Find a transition path of prompts connecting two images.
+        if not self._preprocessed:
+            self.preprocess()
 
-        PHASE 3: This is the main evaluation method for Phase 3.
+        start_idx = self._resolve_to_idx(uuid_1)
+        goal_idx = self._resolve_to_idx(uuid_2)
 
-        Args:
-            uuid_1: Starting image UUID
-            uuid_2: Destination image UUID
+        if start_idx is None or goal_idx is None:
+            return []
 
-        Returns:
-            List of prompts describing the visual transition from uuid_1 to uuid_2
-            First element should be prompt of uuid_1, last should be prompt of uuid_2
-            Length of list represents number of transition steps
+        if start_idx == goal_idx:
+            p = self._prompts_cache[start_idx]
+            return [p] if p else []
 
-        Example:
-            prompts = system.find_transition_prompts(uuid_start, uuid_end)
-            # Returns: [
-            #   "a cat in the snow",          # uuid_start
-            #   "an animal in the snow",      # intermediate
-            #   "a creature in the snow",     # intermediate
-            #   "a dragon in the snow",       # intermediate
-            #   "a dragon by a mountain",     # uuid_end
-            # ]
+        path_indices = None
+        if P3_MODE == "mid":
+            path_indices = self._mid_path(start_idx, goal_idx)
+        if path_indices is None:
+            path_indices = self._two_hop_path(start_idx, goal_idx) or self._shortest_path(start_idx, goal_idx)
+        if path_indices is None:
+            path_indices = [start_idx, goal_idx]
 
-        Evaluation:
-- Metric: Word overlap (how many words match ground truth)
-- Timing: Tested on ~10 transitions
-- Scoring: 30 pts for quality + 10 pts for speed
+        prompts = []
+        for idx in path_indices:
+            prompt = self._prompts_cache[idx]
+            if prompt and prompt != "None":
+                prompts.append(prompt)
 
-        Algorithm overview:
-1. Get prompts for both images (use image_data if available)
-2. Extract meaningful words from prompts (stop word removal)
-3. Build a graph where nodes are images and edges connect similar images
-4. Return prompts along a path
-
-        Key considerations:
-- Path quality: Should gradually transition from uuid_1 to uuid_2
-- Path length: Shorter paths are faster but may skip important intermediates
-        """
-        try:
-            u1 = self._resolve_uuid(uuid_1)
-            u2 = self._resolve_uuid(uuid_2)
-
-            if not u1 or not u2:
-                return []
-
-            if u1 == u2:
-                p = self._get_prompt(u1)
-                return [p] if p else []
-
-            prompt_1 = self._get_prompt(u1)
-            prompt_2 = self._get_prompt(u2)
-
-            if u1 not in self.vectors or u2 not in self.vectors:
-                fallback = []
-                if prompt_1:
-                    fallback.append(prompt_1)
-                if prompt_2 and prompt_2 != prompt_1:
-                    fallback.append(prompt_2)
-                return fallback
-
-            if (
-                self._get_image_vector(u1, normalized=self._preprocessed) is None
-                or self._get_image_vector(u2, normalized=self._preprocessed) is None
-            ):
-                fallback = []
-                if prompt_1:
-                    fallback.append(prompt_1)
-                if prompt_2 and prompt_2 != prompt_1:
-                    fallback.append(prompt_2)
-                return fallback
-
-            kw_1 = self._prompt_tokens.get(u1) or self._extract_keywords(prompt_1)
-            kw_2 = self._prompt_tokens.get(u2) or self._extract_keywords(prompt_2)
-            target_keywords = kw_1 | kw_2
-
-            neighbors_1 = set(self.find_similar_images(u1, k=20).images)
-            neighbors_2 = set(self.find_similar_images(u2, k=20).images)
-
-            ranked_kw_candidates = []
-            if target_keywords and self._prompt_tokens:
-                for u, tokens in self._prompt_tokens.items():
-                    if u != u1 and u != u2:
-                        overlap = len(tokens & target_keywords)
-                        if overlap > 0:
-                            ranked_kw_candidates.append((overlap, u))
-                ranked_kw_candidates.sort(key=lambda item: item[0], reverse=True)
-
-            keyword_candidates = [u for _, u in ranked_kw_candidates[:40]]
-            candidates = list({u1, u2} | neighbors_1 | neighbors_2 | set(keyword_candidates))
-
-            sim_cache = {}
-
-            def get_sim(a: str, b: str) -> float:
-                key = (a, b) if a <= b else (b, a)
-                if key not in sim_cache:
-                    sim_cache[key] = self._pair_similarity(a, b)
-                return sim_cache[key]
-
-            adj = {u: [] for u in candidates}
-            m_neighbors = 8
-
-            for i, u in enumerate(candidates):
-                sims = []
-                for j, v in enumerate(candidates):
-                    if i == j:
-                        continue
-                    sims.append((get_sim(u, v), v))
-                sims.sort(key=lambda x: x[0], reverse=True)
-                for s, v in sims[:m_neighbors]:
-                    cost = max(0.01, 1.0 - s)
-                    adj[u].append((v, cost))
-
-            if all(v != u2 for v, _ in adj[u1]):
-                direct_sim = get_sim(u1, u2)
-                adj[u1].append((u2, max(0.01, 1.0 - direct_sim)))
-
-            dist = {u1: 0.0}
-            parent = {}
-            pq = [(0.0, u1)]
-
-            while pq:
-                d, curr = heapq.heappop(pq)
-                if curr == u2:
-                    break
-                if d > dist.get(curr, float("inf")):
-                    continue
-                for nxt, w in adj.get(curr, ()):
-                    nd = d + w
-                    if nd < dist.get(nxt, float("inf")):
-                        dist[nxt] = nd
-                        parent[nxt] = curr
-                        heapq.heappush(pq, (nd, nxt))
-
-            path = []
-            if u2 in dist:
-                curr = u2
-                while curr in parent:
-                    path.append(curr)
-                    curr = parent[curr]
-                path.append(u1)
-                path.reverse()
-            else:
-                visited = {u1}
-                q = deque([(u1, [u1])])
-                while q:
-                    curr, p = q.popleft()
-                    if curr == u2:
-                        path = p
-                        break
-                    for nxt, _ in adj.get(curr, ()):
-                        if nxt not in visited:
-                            visited.add(nxt)
-                            q.append((nxt, p + [nxt]))
-                if not path:
-                    path = [u1, u2]
-
-            prompts = []
-            for u in path:
-                p = self._get_prompt(u)
-                if p and (not prompts or prompts[-1] != p):
-                    prompts.append(p)
-
-            if not prompts:
-                if prompt_1:
-                    prompts.append(prompt_1)
-                if prompt_2 and prompt_2 != prompt_1:
-                    prompts.append(prompt_2)
-
-            return prompts
-        except Exception:
-            try:
-                p1 = self._get_prompt(uuid_1)
-                p2 = self._get_prompt(uuid_2)
-                out = []
-                if p1:
-                    out.append(p1)
-                if p2 and p2 != p1:
-                    out.append(p2)
-                return out
-            except Exception:
-                return []
+        return prompts
