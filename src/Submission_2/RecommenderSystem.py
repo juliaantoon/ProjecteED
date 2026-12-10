@@ -24,7 +24,7 @@ DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "mid"
-N_MID = 2
+N_MID = 1
 W_MIN = 1.0
 W_SUM = 0.1
 C_W_IMG = 2.0
@@ -398,64 +398,22 @@ class RecommenderSystem:
         va, vb = vecs[a], vecs[b]
         if va is None or vb is None:
             return None
-
         prompts = self._prompts_cache
         used = {prompts[a], prompts[b]}
         dot_fn = self._dot_normalized
-        buckets = self._dim_buckets
-
-        # Filtrat rapid amb el vector mig (va + vb) i els veins precalculats
-        vmid = [x + y for x, y in zip(va, vb)]
-        cand_counts = defaultdict(int)
-        for d, sign in self._top_dims_signed(vmid, 16):
-            for c in buckets.get((d, sign), ()):
-                if c != a and c != b:
-                    cand_counts[c] += 2
-
-        for _, c in self._neighbors[a]:
-            if c != a and c != b:
-                cand_counts[c] += 1
-        for _, c in self._neighbors[b]:
-            if c != a and c != b:
-                cand_counts[c] += 1
-
-        if len(cand_counts) >= 20:
-            candidates = heapq.nlargest(600, cand_counts.keys(), key=cand_counts.__getitem__)
-        else:
-            candidates = [m for m in range(len(vecs)) if m != a and m != b]
-
-        scored = []
-        for m in candidates:
-            vm = vecs[m]
-            if vm is None:
+        best = None
+        for m, vm in enumerate(vecs):
+            if vm is None or m == a or m == b:
                 continue
             pm = prompts[m]
-            if not pm:
+            if not pm or pm in used:
                 continue
             sa = dot_fn(va, vm)
             sb = dot_fn(vb, vm)
             s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
-            scored.append((s, sa - sb, m))
-
-        if not scored:
-            return None
-
-        scored.sort(key=lambda x: -x[0])
-        chosen = []
-        for s, d, m in scored:
-            pm = prompts[m]
-            if pm in used:
-                continue
-            used.add(pm)
-            chosen.append((d, m))
-            if len(chosen) >= max(1, N_MID):
-                break
-
-        if not chosen:
-            return None
-
-        chosen.sort(key=lambda x: -x[0])
-        return [a] + [m for _, m in chosen] + [b]
+            if best is None or s > best[0]:
+                best = (s, m)
+        return [a, best[1], b] if best else None
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
