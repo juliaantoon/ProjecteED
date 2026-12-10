@@ -24,7 +24,9 @@ DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "mid"
-N_MID = 1
+N_MID = 1            
+W_TXT = 0.0          
+N_MID_CANDIDATES = 600
 W_MIN = 1.0
 W_SUM = 0.1
 C_W_IMG = 2.0
@@ -393,27 +395,58 @@ class RecommenderSystem:
                 best = (c, m)
         return [a, best[1], b] if best else None
 
-    def _mid_path(self, a, b):
+    def _mid_candidates(self, a, b):
+        """Preseleccio amb els buckets, per no recorrer totes les imatges."""
+        va, vb = self._norm_img_vecs[a], self._norm_img_vecs[b]
+        v_mid = [x + y for x, y in zip(va, vb)]
+        counts = defaultdict(int)
+        for vec, n_dims in ((v_mid, 48), (va, 14), (vb, 14)):
+            for key in self._top_dims_signed(vec, n_dims):
+                for c in self._dim_buckets.get(key, ()):
+                    counts[c] += 1
+        return heapq.nlargest(N_MID_CANDIDATES, counts, key=counts.__getitem__)
+
+    def _best_between(self, a, b, used):
         vecs = self._norm_img_vecs
-        va, vb = vecs[a], vecs[b]
-        if va is None or vb is None:
-            return None
+        txts = self._norm_txt_vecs
         prompts = self._prompts_cache
-        used = {prompts[a], prompts[b]}
         dot_fn = self._dot_normalized
-        best = None
-        for m, vm in enumerate(vecs):
-            if vm is None or m == a or m == b:
-                continue
-            pm = prompts[m]
-            if not pm or pm in used:
-                continue
-            sa = dot_fn(va, vm)
-            sb = dot_fn(vb, vm)
-            s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
-            if best is None or s > best[0]:
-                best = (s, m)
-        return [a, best[1], b] if best else None
+        va, vb = vecs[a], vecs[b]
+        ta, tb = txts[a], txts[b]
+
+        # si la preseleccio no dona cap resultat, es recorren totes
+        for candidates in (self._mid_candidates(a, b), range(len(vecs))):
+            best = None
+            for m in candidates:
+                vm = vecs[m]
+                if vm is None or not prompts[m] or prompts[m] in used:
+                    continue
+                sa = dot_fn(va, vm)
+                sb = dot_fn(vb, vm)
+                if W_TXT and ta and tb and txts[m]:
+                    sa += W_TXT * dot_fn(ta, txts[m])
+                    sb += W_TXT * dot_fn(tb, txts[m])
+                s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
+                if best is None or s > best[0]:
+                    best = (s, m)
+            if best is not None:
+                return best[1]
+        return None
+
+    def _mid_path(self, a, b):
+        if self._norm_img_vecs[a] is None or self._norm_img_vecs[b] is None:
+            return None
+        used = {self._prompts_cache[a], self._prompts_cache[b]}
+        mid = self._best_between(a, b, used)
+        if mid is None:
+            return None
+        path = [a, mid, b]
+        if N_MID >= 2:
+            used.add(self._prompts_cache[mid])
+            second = self._best_between(mid, b, used)
+            if second is not None:
+                path.insert(2, second)
+        return path
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
