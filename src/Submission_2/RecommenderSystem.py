@@ -24,8 +24,7 @@ DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "mid"
-N_MID = 2
-REFINE_FIRST = True  
+N_MID = 1
 W_TXT = 0.0
 N_MID_CANDIDATES = 600
 W_MIN = 1.0
@@ -415,6 +414,7 @@ class RecommenderSystem:
         va, vb = vecs[a], vecs[b]
         ta, tb = txts[a], txts[b]
 
+        # si la preseleccio no dona cap resultat, es recorren totes
         for candidates in (self._mid_candidates(a, b), range(len(vecs))):
             best = None
             for m in candidates:
@@ -449,13 +449,6 @@ class RecommenderSystem:
                 break
             path.insert(len(path) - 1, nxt)
             cur = nxt
-
-        # el primer paso se recalcula entre el origen y el segundo intermedio
-        if REFINE_FIRST and len(path) == 4:
-            used = {self._prompts_cache[i] for i in (path[0], path[2], path[3])}
-            new = self._best_between(a, path[2], used)
-            if new is not None:
-                path[1] = new
         return path
 
     def _build_repro_graph(self):
