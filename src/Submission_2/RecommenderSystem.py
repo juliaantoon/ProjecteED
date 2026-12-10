@@ -468,6 +468,8 @@ class RecommenderSystem:
                     w = 1.0
                 else:
                     w = 1.0 + 1e-3 * (1.0 - sim)
+                if w < 1e-6:
+                    w = 1e-6   # evita pesos negativos (sim>1 por redondeo) -> bucle infinito en Dijkstra
                 if j not in g[i] or w < g[i][j]:
                     g[i][j] = w
                 if REPRO_SYM and (i not in g[j] or w < g[j][i]):
@@ -516,7 +518,10 @@ class RecommenderSystem:
 
         path_indices = None
         if P3_MODE == "repro":
-            path_indices = self._repro_path(start_idx, goal_idx)
+            try:
+                path_indices = self._repro_path(start_idx, goal_idx)
+            except Exception:
+                path_indices = None
         if path_indices is None:
             path_indices = self._mid_path(start_idx, goal_idx)
         if path_indices is None:
