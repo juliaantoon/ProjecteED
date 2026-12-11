@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+ # -*- coding: utf-8 -*-
 """
 SearchMetadata.py : ** REQUIRED ** El vostre codi de la classe SearchMetadata.
 
@@ -53,11 +53,8 @@ Notes:
 - Els operadors lògics NO modifiquen les llistes originals
 - Aquests mètodes NO retornen objectes Gallery, sinó llistes simples
 """
-from bisect import bisect_right
-
+from collections import defaultdict
 import cfg
-
-_SEP = "\x00"  
 
 
 class SearchMetadata:
@@ -70,57 +67,79 @@ class SearchMetadata:
         self._cached_count = -1
         self._dims_cache = None
 
+        self._prompt_entries = None
+        self._prompt_trigrams = None
+        self._prompt_query_cache = {}
+
+        # Preindexa els prompts durant la inicialització si ImageData ja està carregat
+        if self._image_data is not None:
+            images_dict = getattr(self._image_data, "_images", None)
+            if images_dict:
+                self._sync_cache(images_dict)
+                self._build_prompt_index(images_dict)
+
     def _sync_cache(self, images_dict: dict) -> None:
         """Manté la memòria cau sincronitzada amb el nombre d'imatges d'ImageData."""
         n = len(images_dict)
         if n != self._cached_count:
             self._field_cache.clear()
             self._dims_cache = None
+            self._prompt_entries = None
+            self._prompt_trigrams = None
+            self._prompt_query_cache.clear()
             self._cached_count = n
 
+    def _build_prompt_index(self, images_dict: dict) -> None:
+        """Construeix un índex invertit de trigrames case-sensitive per al camp Prompt."""
+        if self._prompt_entries is not None:
+            return
+
+        getter = getattr(self._image_data, "get_prompt", None)
+        if getter is None:
+            return
+
+        entries = []
+        trigrams = defaultdict(set)
+
+        for uuid in images_dict:
+            valor = getter(uuid)
+            if valor is not None and valor != "None":
+                s = str(valor)
+                idx = len(entries)
+                entries.append((uuid, s))
+                # Extraiem els trigrames únics de cada prompt
+                n_s = len(s)
+                if n_s >= 3:
+                    for i in range(n_s - 2):
+                        trigrams[s[i:i + 3]].add(idx)
+
+        self._prompt_entries = entries
+        self._prompt_trigrams = dict(trigrams)
+        self._field_cache["get_prompt"] = entries
+
     def _get_cached_field(self, nom_getter: str, images_dict: dict):
-        """
-        Prepara i retorna (uuids, valors, text_unit, offsets) d'un camp.
-        - uuids/valors: només les imatges amb valor (sense None).
-        - text_unit: tots els valors units amb un separador.
-        - offsets: posició d'inici de cada valor dins de text_unit
-          (None si algun valor conté el separador: cal fer servir el bucle clàssic).
-        """
-        cached = self._field_cache.get(nom_getter)
-        if cached is not None:
-            return cached
+        """Prepara i retorna la llista de parells (uuid, valor_str) d'un camp."""
+        entries = self._field_cache.get(nom_getter)
+        if entries is not None:
+            return entries
 
         getter = getattr(self._image_data, nom_getter, None)
         if getter is None:
             return None
 
-        uuids = []
-        valors = []
+        entries = []
         for uuid in images_dict:
             valor = getter(uuid)
             if valor is not None and valor != "None":
-                uuids.append(uuid)
-                valors.append(str(valor))
+                entries.append((uuid, str(valor)))
 
-        offsets = None
-        text_unit = ""
-        if not any(_SEP in v for v in valors):
-            offsets = []
-            pos = 0
-            for v in valors:
-                offsets.append(pos)
-                pos += len(v) + 1
-            text_unit = _SEP.join(valors)
-
-        cached = (uuids, valors, text_unit, offsets)
-        self._field_cache[nom_getter] = cached
-        return cached
+        self._field_cache[nom_getter] = entries
+        return entries
 
     def _cercar(self, nom_getter: str, sub) -> list:
         """Busca una subcadena en un camp de metadades i retorna els UUID coincidents."""
         llista_uuids = []
 
-        # Comprova que ImageData i el terme de cerca estiguin disponibles.
         if self._image_data is None or sub is None:
             return llista_uuids
 
@@ -130,31 +149,11 @@ class SearchMetadata:
 
         self._sync_cache(images_dict)
         sub_str = str(sub)
-        cached = self._get_cached_field(nom_getter, images_dict)
-        if cached is None:
+        entries = self._get_cached_field(nom_getter, images_dict)
+        if entries is None:
             return llista_uuids
 
-        uuids, valors, text_unit, offsets = cached
-
-        # Subcadena buida: coincideix amb tots els valors (igual que str.find).
-        if sub_str == "":
-            return list(uuids)
-
-        # Camí ràpid: una sola cerca contínua en C sobre el text unit.
-        if offsets is not None and _SEP not in sub_str:
-            n = len(uuids)
-            find = text_unit.find
-            pos = find(sub_str)
-            while pos != -1:
-                i = bisect_right(offsets, pos) - 1
-                llista_uuids.append(uuids[i])
-                if i + 1 >= n:
-                    break
-                pos = find(sub_str, offsets[i + 1])
-            return llista_uuids
-
-        # Camí de reserva: bucle clàssic.
-        for uuid, valor_str in zip(uuids, valors):
+        for uuid, valor_str in entries:
             if valor_str.find(sub_str) != -1:
                 llista_uuids.append(uuid)
 
@@ -162,7 +161,59 @@ class SearchMetadata:
 
     def prompt(self, sub: str) -> list:
         """Busca imatges que contenen la subcadena indicada al prompt."""
-        return self._cercar("get_prompt", sub)
+        if self._image_data is None or sub is None:
+            return []
+
+        images_dict = getattr(self._image_data, "_images", None)
+        if not images_dict:
+            return []
+
+        self._sync_cache(images_dict)
+        if self._prompt_entries is None:
+            self._build_prompt_index(images_dict)
+            if self._prompt_entries is None:
+                return []
+
+        sub_str = str(sub)
+        cached = self._prompt_query_cache.get(sub_str)
+        if cached is not None:
+            return list(cached)
+
+        entries = self._prompt_entries
+        n_sub = len(sub_str)
+
+        if n_sub >= 3:
+            trigrams = self._prompt_trigrams
+            sets = []
+            for i in range(n_sub - 2):
+                s = trigrams.get(sub_str[i:i + 3])
+                if s is None:
+                    self._prompt_query_cache[sub_str] = []
+                    return []
+                sets.append(s)
+
+            sets.sort(key=len)
+            candidates = sets[0]
+            for s in sets[1:]:
+                candidates = candidates & s
+                if not candidates:
+                    self._prompt_query_cache[sub_str] = []
+                    return []
+
+            resultat = [
+                entries[idx][0]
+                for idx in sorted(candidates)
+                if entries[idx][1].find(sub_str) != -1
+            ]
+        else:
+            resultat = [
+                uuid
+                for uuid, valor_str in entries
+                if valor_str.find(sub_str) != -1
+            ]
+
+        self._prompt_query_cache[sub_str] = resultat
+        return list(resultat)
 
     def model(self, sub: str) -> list:
         """Busca imatges segons el model d'IA utilitzat."""
@@ -196,7 +247,6 @@ class SearchMetadata:
         """Busca imatges que tenen les dimensions indicades."""
         llista_uuids = []
 
-        # Comprova que les dimensions i ImageData estiguin disponibles.
         if self._image_data is None or width is None or height is None:
             return llista_uuids
 
@@ -212,20 +262,14 @@ class SearchMetadata:
 
         self._sync_cache(images_dict)
         if self._dims_cache is None:
-            dims_entries = []
+            dims_map = defaultdict(list)
             for uuid in images_dict:
                 dims = self._image_data.get_dimensions(uuid)
                 if dims is not None:
-                    dims_entries.append((uuid, tuple(dims)))
-            self._dims_cache = dims_entries
+                    dims_map[tuple(dims)].append(uuid)
+            self._dims_cache = dict(dims_map)
 
-        target = (w_val, h_val)
-        # Compara les dimensions de cada imatge amb les dimensions indicades.
-        for uuid, dims_tuple in self._dims_cache:
-            if dims_tuple == target:
-                llista_uuids.append(uuid)
-
-        return llista_uuids
+        return list(self._dims_cache.get((w_val, h_val), ()))
 
     def and_operator(self, list1: list, list2: list) -> list:
         """Retorna la intersecció de dues llistes d'UUID."""
