@@ -23,15 +23,13 @@ HOP_COST = 0.65
 DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
-P3_MODE = "waypoints"
+P3_MODE = "bisect"
 N_MID = 2
+BISECT_DEPTH = 2
 W_TXT = 0.0
 N_MID_CANDIDATES = 600
 W_MIN = 1.0
 W_SUM = 0.1
-REPRO_K = 10
-REPRO_SYM = True
-REPRO_COST = "linear"
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
@@ -85,8 +83,6 @@ class RecommenderSystem:
         self._wlen = []
         self._dim_buckets = defaultdict(list)
         self._graph = None
-        self._repro_graph = None
-        self._sum_cands = None
         self._neighbors = None
         self._topk = {}
         self._preprocessed = False
@@ -452,118 +448,25 @@ class RecommenderSystem:
             cur = nxt
         return path
 
-    def _sum_mid_path(self, a, b):
-        """Camino de 3 pasos [A, M, B]: M es la imagen (con prompt) que maximiza
-        sim(A,M) + sim(B,M) = M . (A + B). Con vectores normalizados equivale a la
-        imagen mas cercana al punto medio de A y B."""
-        vecs = self._norm_img_vecs
-        va, vb = vecs[a], vecs[b]
-        if va is None or vb is None:
-            return None
-        prompts = self._prompts_cache
-        if self._sum_cands is None:
-            self._sum_cands = [m for m in range(len(vecs)) if vecs[m] is not None and prompts[m]]
-        s = [x + y for x, y in zip(va, vb)]
-        pa, pb = prompts[a], prompts[b]
-        best_score, best_m = None, None
-        for m in self._sum_cands:
-            if m == a or m == b:
-                continue
-            pm = prompts[m]
-            if pm == pa or pm == pb:
-                continue
-            sc = sum(map(mul, s, vecs[m]))
-            if best_score is None or sc > best_score:
-                best_score, best_m = sc, m
-        if best_m is None:
-            return None
-        return [a, best_m, b]
+    def _bisect(self, a, b, depth, used):
+        if depth <= 0:
+            return []
+        m = self._best_between(a, b, used)
+        if m is None:
+            return []
+        used.add(self._prompts_cache[m])
+        left = self._bisect(a, m, depth - 1, used)
+        right = self._bisect(m, b, depth - 1, used)
+        return left + [m] + right
 
-    def _waypoint_path(self, a, b):
-        vecs = self._norm_img_vecs
-        va, vb = vecs[a], vecs[b]
-        if va is None or vb is None:
+    def _bisect_path(self, a, b):
+        if self._norm_img_vecs[a] is None or self._norm_img_vecs[b] is None:
             return None
-        prompts = self._prompts_cache
-        used = {prompts[a], prompts[b]}
-        dot_fn = self._dot_normalized
-        path = [a]
-        for k in range(1, N_MID + 1):
-            t = k / (N_MID + 1)
-            w = [(1.0 - t) * x + t * y for x, y in zip(va, vb)]
-            counts = defaultdict(int)
-            for key in self._top_dims_signed(w, 48):
-                for c in self._dim_buckets.get(key, ()):
-                    counts[c] += 1
-            pre = heapq.nlargest(N_MID_CANDIDATES, counts, key=counts.__getitem__)
-            best = None
-            for pool in (pre, range(len(vecs))):
-                for m in pool:
-                    vm = vecs[m]
-                    if m == a or m == b or vm is None or not prompts[m] or prompts[m] in used:
-                        continue
-                    s = dot_fn(w, vm)
-                    if best is None or s > best[0]:
-                        best = (s, m)
-                if best is not None:
-                    break
-            if best is None:
-                return None
-            used.add(prompts[best[1]])
-            path.append(best[1])
-        path.append(b)
-        return path
-
-    def _build_repro_graph(self):
-        if self._repro_graph is not None:
-            return
-        n = len(self._keys)
-        g = [dict() for _ in range(n)]
-        for i in range(n):
-            for sim, j in self._neighbors[i][:REPRO_K]:
-                if REPRO_COST == "linear":
-                    w = 1.0 - sim
-                elif REPRO_COST == "inverse":
-                    w = 1.0 / max(sim, 1e-6)
-                elif REPRO_COST == "squared":
-                    w = (1.0 - sim) ** 2
-                elif REPRO_COST == "hops":
-                    w = 1.0
-                else:
-                    w = 1.0 + 1e-3 * (1.0 - sim)
-                if w < 1e-6:
-                    w = 1e-6
-                if j not in g[i] or w < g[i][j]:
-                    g[i][j] = w
-                if REPRO_SYM and (i not in g[j] or w < g[j][i]):
-                    g[j][i] = w
-        self._repro_graph = g
-
-    def _repro_path(self, s, t):
-        self._build_repro_graph()
-        g = self._repro_graph
-        dist = {s: 0.0}
-        prev = {}
-        pq = [(0.0, s)]
-        while pq:
-            d, u = heapq.heappop(pq)
-            if u == t:
-                break
-            if d > dist.get(u, float("inf")):
-                continue
-            for v, w in g[u].items():
-                nd = d + w
-                if nd < dist.get(v, float("inf")):
-                    dist[v] = nd
-                    prev[v] = u
-                    heapq.heappush(pq, (nd, v))
-        if t not in dist:
+        used = {self._prompts_cache[a], self._prompts_cache[b]}
+        mids = self._bisect(a, b, BISECT_DEPTH, used)
+        if not mids:
             return None
-        path = [t]
-        while path[-1] != s:
-            path.append(prev[path[-1]])
-        path.reverse()
-        return path
+        return [a] + mids + [b]
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
@@ -580,15 +483,11 @@ class RecommenderSystem:
             return [p] if p else []
 
         path_indices = None
-        try:
-            if P3_MODE == "sum":
-                path_indices = self._sum_mid_path(start_idx, goal_idx)
-            elif P3_MODE == "waypoints":
-                path_indices = self._waypoint_path(start_idx, goal_idx)
-            elif P3_MODE == "repro":
-                path_indices = self._repro_path(start_idx, goal_idx)
-        except Exception:
-            path_indices = None
+        if P3_MODE == "bisect":
+            try:
+                path_indices = self._bisect_path(start_idx, goal_idx)
+            except Exception:
+                path_indices = None
         if path_indices is None:
             path_indices = self._mid_path(start_idx, goal_idx)
         if path_indices is None:
