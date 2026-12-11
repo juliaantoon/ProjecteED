@@ -27,6 +27,7 @@ P3_MODE = "mid"
 N_MID = 2
 BISECT_DEPTH = 2
 W_TXT = 0.0
+W_WORD = 0.04
 N_MID_CANDIDATES = 600
 W_MIN = 1.0
 W_SUM = 0.1
@@ -407,9 +408,11 @@ class RecommenderSystem:
         vecs = self._norm_img_vecs
         txts = self._norm_txt_vecs
         prompts = self._prompts_cache
+        words = self._words_cache
         dot_fn = self._dot_normalized
         va, vb = vecs[a], vecs[b]
         ta, tb = txts[a], txts[b]
+        wa, wb = words[a], words[b]
 
         # si la preseleccio no dona cap resultat, es recorren totes
         for candidates in (self._mid_candidates(a, b), range(len(vecs))):
@@ -424,6 +427,11 @@ class RecommenderSystem:
                     sa += W_TXT * dot_fn(ta, txts[m])
                     sb += W_TXT * dot_fn(tb, txts[m])
                 s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
+                if W_WORD:
+                    wm = words[m]
+                    ov_a = len(wm & wa)
+                    ov_b = len(wm & wb)
+                    s += W_WORD * (2 * (ov_a if ov_a < ov_b else ov_b) + ov_a + ov_b)
                 if best is None or s > best[0]:
                     best = (s, m)
             if best is not None:
