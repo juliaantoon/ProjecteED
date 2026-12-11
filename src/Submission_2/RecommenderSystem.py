@@ -26,10 +26,10 @@ SYMMETRIC = True
 P3_MODE = "mid"
 N_MID = 2
 BISECT_DEPTH = 2
-W_TXT = 0.25
-N_MID_CANDIDATES = 320
+W_TXT = 0.0
+N_MID_CANDIDATES = 600
 W_MIN = 1.0
-W_SUM = 0.15
+W_SUM = 0.1
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
@@ -397,7 +397,7 @@ class RecommenderSystem:
         va, vb = self._norm_img_vecs[a], self._norm_img_vecs[b]
         v_mid = [x + y for x, y in zip(va, vb)]
         counts = defaultdict(int)
-        for vec, n_dims in ((v_mid, 32), (va, 10), (vb, 10)):
+        for vec, n_dims in ((v_mid, 48), (va, 14), (vb, 14)):
             for key in self._top_dims_signed(vec, n_dims):
                 for c in self._dim_buckets.get(key, ()):
                     counts[c] += 1
