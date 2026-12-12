@@ -24,15 +24,15 @@ DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "mid"
-P3_MODE = "bisect"
-N_MID = 3
-BISECT_DEPTH = 2
+N_MID = 1
+ALLOW_DUP_PROMPTS = True  
 W_TXT = 0.0
-W_WORD = 0.0
-N_MID_CANDIDATES = 600
-W_MIN = 1.0
-W_SUM = 0.1
-
+N_MID_CANDIDATES = 10000
+W_MIN = 0.0
+W_SUM = 1.0
+REPRO_K = 10
+REPRO_SYM = True
+REPRO_COST = "linear"
 
 N_TOP_DIMS = 12
 N_CANDIDATES = 400
@@ -86,6 +86,7 @@ class RecommenderSystem:
         self._wlen = []
         self._dim_buckets = defaultdict(list)
         self._graph = None
+        self._repro_graph = None
         self._neighbors = None
         self._topk = {}
         self._preprocessed = False
@@ -410,18 +411,18 @@ class RecommenderSystem:
         vecs = self._norm_img_vecs
         txts = self._norm_txt_vecs
         prompts = self._prompts_cache
-        words = self._words_cache
         dot_fn = self._dot_normalized
         va, vb = vecs[a], vecs[b]
         ta, tb = txts[a], txts[b]
-        wa, wb = words[a], words[b]
 
         # si la preseleccio no dona cap resultat, es recorren totes
         for candidates in (self._mid_candidates(a, b), range(len(vecs))):
             best = None
             for m in candidates:
                 vm = vecs[m]
-                if vm is None or not prompts[m] or prompts[m] in used:
+                if vm is None or not prompts[m] or m == a or m == b:
+                    continue
+                if not ALLOW_DUP_PROMPTS and prompts[m] in used:
                     continue
                 sa = dot_fn(va, vm)
                 sb = dot_fn(vb, vm)
@@ -429,11 +430,6 @@ class RecommenderSystem:
                     sa += W_TXT * dot_fn(ta, txts[m])
                     sb += W_TXT * dot_fn(tb, txts[m])
                 s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
-                if W_WORD:
-                    wm = words[m]
-                    ov_a = len(wm & wa)
-                    ov_b = len(wm & wb)
-                    s += W_WORD * (2 * (ov_a if ov_a < ov_b else ov_b) + ov_a + ov_b)
                 if best is None or s > best[0]:
                     best = (s, m)
             if best is not None:
@@ -458,25 +454,54 @@ class RecommenderSystem:
             cur = nxt
         return path
 
-    def _bisect(self, a, b, depth, used):
-        if depth <= 0:
-            return []
-        m = self._best_between(a, b, used)
-        if m is None:
-            return []
-        used.add(self._prompts_cache[m])
-        left = self._bisect(a, m, depth - 1, used)
-        right = self._bisect(m, b, depth - 1, used)
-        return left + [m] + right
+    def _build_repro_graph(self):
+        if self._repro_graph is not None:
+            return
+        n = len(self._keys)
+        g = [dict() for _ in range(n)]
+        for i in range(n):
+            for sim, j in self._neighbors[i][:REPRO_K]:
+                if REPRO_COST == "linear":
+                    w = 1.0 - sim
+                elif REPRO_COST == "inverse":
+                    w = 1.0 / max(sim, 1e-6)
+                elif REPRO_COST == "squared":
+                    w = (1.0 - sim) ** 2
+                elif REPRO_COST == "hops":
+                    w = 1.0
+                else:
+                    w = 1.0 + 1e-3 * (1.0 - sim)
+                if j not in g[i] or w < g[i][j]:
+                    g[i][j] = w
+                if REPRO_SYM and (i not in g[j] or w < g[j][i]):
+                    g[j][i] = w
+        self._repro_graph = g
 
-    def _bisect_path(self, a, b):
-        if self._norm_img_vecs[a] is None or self._norm_img_vecs[b] is None:
+    def _repro_path(self, s, t):
+        self._build_repro_graph()
+        g = self._repro_graph
+        dist = {s: 0.0}
+        prev = {}
+        pq = [(0.0, s)]
+        while pq:
+            d, u = heapq.heappop(pq)
+            if u == t:
+                break
+            if d > dist.get(u, float("inf")):
+                continue
+            for v, w in g[u].items():
+                nd = d + w
+                if nd < dist.get(v, float("inf")):
+                    dist[v] = nd
+                    prev[v] = u
+                    heapq.heappush(pq, (nd, v))
+        if t not in dist:
             return None
-        used = {self._prompts_cache[a], self._prompts_cache[b]}
-        mids = self._bisect(a, b, BISECT_DEPTH, used)
-        if not mids:
-            return None
-        return [a] + mids + [b]
+        path = [t]
+        while path[-1] != s:
+            path.append(prev[path[-1]])
+        path.reverse()
+        return path
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._preprocessed:
@@ -493,11 +518,8 @@ class RecommenderSystem:
             return [p] if p else []
 
         path_indices = None
-        if P3_MODE == "bisect":
-            try:
-                path_indices = self._bisect_path(start_idx, goal_idx)
-            except Exception:
-                path_indices = None
+        if P3_MODE == "repro":
+            path_indices = self._repro_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = self._mid_path(start_idx, goal_idx)
         if path_indices is None:
