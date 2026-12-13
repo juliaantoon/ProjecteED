@@ -13,7 +13,6 @@ import json
 import math
 import re
 import heapq
-import time
 from operator import mul
 from collections import defaultdict
 
@@ -26,10 +25,8 @@ LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "thresh"
 TAU = 0.68
-TAU_FALLBACKS = (0.66, 0.64)  
 THRESH_COST = "lin"  
 N_SIDE = 150
-BIDIR_SECONDS = 12  
 N_MID = 2
 W_TXT = 0.0
 N_MID_CANDIDATES = 600
@@ -508,64 +505,7 @@ class RecommenderSystem:
                     cost = edge_cost(x) + edge_cost(z) + edge_cost(y)
                     if best is None or cost < best[0]:
                         best = (cost, [a, i, j, b])
-        if best is None:
-            return self._bidir_path(a, b, tau)
-        return best[1]
-
-    def _bidir_path(self, a, b, tau):
-        """Dijkstra bidireccional con vecinos calculados al vuelo (caminos de 5 o mas nodos)."""
-        vecs = self._norm_img_vecs
-        prompts = self._prompts_cache
-        dot_fn = self._dot_normalized
-        valid = [m for m in range(len(vecs)) if vecs[m] is not None and prompts[m]]
-        if THRESH_COST == "log":
-            edge_cost = lambda sim: -math.log(min(sim, 0.999999))
-        else:
-            edge_cost = lambda sim: 1.0 - sim
-        INF = float("inf")
-        dist = [{a: 0.0}, {b: 0.0}]
-        prev = [{}, {}]
-        heaps = [[(0.0, a)], [(0.0, b)]]
-        done = [set(), set()]
-        best_cost, meet = INF, None
-        t0 = time.perf_counter()
-        while heaps[0] and heaps[1]:
-            if heaps[0][0][0] + heaps[1][0][0] >= best_cost:
-                break
-            if time.perf_counter() - t0 > BIDIR_SECONDS:
-                break
-            side = 0 if heaps[0][0][0] <= heaps[1][0][0] else 1
-            d, u = heapq.heappop(heaps[side])
-            if u in done[side]:
-                continue
-            done[side].add(u)
-            vu = vecs[u]
-            for v in valid:
-                if v == u:
-                    continue
-                sim = dot_fn(vu, vecs[v])
-                if sim < tau:
-                    continue
-                nd = d + edge_cost(sim)
-                if nd < dist[side].get(v, INF):
-                    dist[side][v] = nd
-                    prev[side][v] = u
-                    heapq.heappush(heaps[side], (nd, v))
-                    other = dist[1 - side].get(v)
-                    if other is not None and nd + other < best_cost:
-                        best_cost, meet = nd + other, v
-        if meet is None:
-            return None
-        left = [meet]
-        while left[-1] != a:
-            left.append(prev[0][left[-1]])
-        left.reverse()
-        right = []
-        cur = meet
-        while cur != b:
-            cur = prev[1][cur]
-            right.append(cur)
-        return left + right
+        return best[1] if best else None
 
     def _build_repro_graph(self):
         if self._repro_graph is not None:
@@ -632,10 +572,7 @@ class RecommenderSystem:
 
         path_indices = None
         if P3_MODE == "thresh":
-            for tau in (TAU,) + TAU_FALLBACKS:
-                path_indices = self._thresh_path(start_idx, goal_idx, tau)
-                if path_indices is not None:
-                    break
+            path_indices = self._thresh_path(start_idx, goal_idx, TAU)
         if path_indices is None and P3_MODE == "repro":
             path_indices = self._repro_path(start_idx, goal_idx)
         if path_indices is None:
