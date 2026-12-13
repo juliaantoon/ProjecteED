@@ -23,13 +23,14 @@ HOP_COST = 0.65
 DUP_PENALTY = 0.40
 LEN_PENALTY = 0.025
 SYMMETRIC = True
-P3_MODE = "mid"
-N_MID = 1
-ALLOW_DUP_PROMPTS = True  
+P3_MODE = "thresh"
+TAU = 0.70
+N_SIDE = 150
+N_MID = 2
 W_TXT = 0.0
-N_MID_CANDIDATES = 10000
-W_MIN = 0.0
-W_SUM = 1.0
+N_MID_CANDIDATES = 600
+W_MIN = 1.0
+W_SUM = 0.1
 REPRO_K = 10
 REPRO_SYM = True
 REPRO_COST = "linear"
@@ -420,9 +421,7 @@ class RecommenderSystem:
             best = None
             for m in candidates:
                 vm = vecs[m]
-                if vm is None or not prompts[m] or m == a or m == b:
-                    continue
-                if not ALLOW_DUP_PROMPTS and prompts[m] in used:
+                if vm is None or not prompts[m] or prompts[m] in used:
                     continue
                 sa = dot_fn(va, vm)
                 sb = dot_fn(vb, vm)
@@ -453,6 +452,54 @@ class RecommenderSystem:
             path.insert(len(path) - 1, nxt)
             cur = nxt
         return path
+
+    def _thresh_path(self, a, b):
+        """Camino mas barato en el grafo de umbral: arista si sim >= TAU, coste 1 - sim.
+        Se evaluan caminos de 2, 3 y 4 nodos; devuelve None si no hay ninguno."""
+        vecs = self._norm_img_vecs
+        prompts = self._prompts_cache
+        va, vb = vecs[a], vecs[b]
+        if va is None or vb is None:
+            return None
+        dot_fn = self._dot_normalized
+        best = None  # (coste, camino)
+
+        sab = dot_fn(va, vb)
+        if sab >= TAU:
+            best = (1.0 - sab, [a, b])
+
+        side_a, side_b = [], []
+        best2 = None
+        for m in range(len(vecs)):
+            vm = vecs[m]
+            if vm is None or not prompts[m] or m == a or m == b:
+                continue
+            x = dot_fn(va, vm)
+            y = dot_fn(vb, vm)
+            if x >= TAU:
+                side_a.append((x, m))
+            if y >= TAU:
+                side_b.append((y, m))
+                if x >= TAU and (best2 is None or x + y > best2[0]):
+                    best2 = (x + y, m)
+        if best2 is not None:
+            cost = 2.0 - best2[0]
+            if best is None or cost < best[0]:
+                best = (cost, [a, best2[1], b])
+
+        side_a = heapq.nlargest(N_SIDE, side_a)
+        side_b = heapq.nlargest(N_SIDE, side_b)
+        for x, i in side_a:
+            vi = vecs[i]
+            for y, j in side_b:
+                if i == j:
+                    continue
+                z = dot_fn(vi, vecs[j])
+                if z >= TAU:
+                    cost = 3.0 - x - y - z
+                    if best is None or cost < best[0]:
+                        best = (cost, [a, i, j, b])
+        return best[1] if best else None
 
     def _build_repro_graph(self):
         if self._repro_graph is not None:
@@ -518,7 +565,9 @@ class RecommenderSystem:
             return [p] if p else []
 
         path_indices = None
-        if P3_MODE == "repro":
+        if P3_MODE == "thresh":
+            path_indices = self._thresh_path(start_idx, goal_idx)
+        if path_indices is None and P3_MODE == "repro":
             path_indices = self._repro_path(start_idx, goal_idx)
         if path_indices is None:
             path_indices = self._mid_path(start_idx, goal_idx)
