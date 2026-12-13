@@ -25,8 +25,8 @@ LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "thresh"
 TAU = 0.68
-THRESH_COST = "lin"
-N_SIDE = 150
+THRESH_COST = "lin"  
+N_SIDE = 800
 N_MID = 2
 W_TXT = 0.0
 N_MID_CANDIDATES = 600
@@ -464,10 +464,14 @@ class RecommenderSystem:
             return None
         dot_fn = self._dot_normalized
         best = None  # (coste, camino)
+        if THRESH_COST == "log":
+            edge_cost = lambda sim: -math.log(min(sim, 0.999999))
+        else:
+            edge_cost = lambda sim: 1.0 - sim
 
         sab = dot_fn(va, vb)
         if sab >= TAU:
-            best = (1.0 - sab, [a, b])
+            best = (edge_cost(sab), [a, b])
 
         side_a, side_b = [], []
         best2 = None
@@ -481,12 +485,13 @@ class RecommenderSystem:
                 side_a.append((x, m))
             if y >= TAU:
                 side_b.append((y, m))
-                if x >= TAU and (best2 is None or x + y > best2[0]):
-                    best2 = (x + y, m)
+                if x >= TAU:
+                    c2 = edge_cost(x) + edge_cost(y)
+                    if best2 is None or c2 < best2[0]:
+                        best2 = (c2, m)
         if best2 is not None:
-            cost = 2.0 - best2[0]
-            if best is None or cost < best[0]:
-                best = (cost, [a, best2[1], b])
+            if best is None or best2[0] < best[0]:
+                best = (best2[0], [a, best2[1], b])
 
         side_a = heapq.nlargest(N_SIDE, side_a)
         side_b = heapq.nlargest(N_SIDE, side_b)
@@ -497,7 +502,7 @@ class RecommenderSystem:
                     continue
                 z = dot_fn(vi, vecs[j])
                 if z >= TAU:
-                    cost = 3.0 - x - y - z
+                    cost = edge_cost(x) + edge_cost(z) + edge_cost(y)
                     if best is None or cost < best[0]:
                         best = (cost, [a, i, j, b])
         return best[1] if best else None
