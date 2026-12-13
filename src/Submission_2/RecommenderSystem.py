@@ -27,7 +27,8 @@ P3_MODE = "thresh"
 TAU = 0.68
 THRESH_COST = "lin"  
 N_SIDE = 150
-N_MID = 4
+N_MID = 3
+FALLBACK_MODE = "interp"  
 W_TXT = 0.0
 N_MID_CANDIDATES = 600
 W_MIN = 1.0
@@ -436,9 +437,40 @@ class RecommenderSystem:
                 return best[1]
         return None
 
+    def _interp_path(self, a, b):
+        """N_MID intermedias repartidas a distancias iguales entre origen y destino."""
+        vecs = self._norm_img_vecs
+        prompts = self._prompts_cache
+        va, vb = vecs[a], vecs[b]
+        dot_fn = self._dot_normalized
+        used = {prompts[a], prompts[b]}
+        path = [a]
+        for k in range(1, N_MID + 1):
+            t = k / (N_MID + 1.0)
+            target = [(1.0 - t) * x + t * y for x, y in zip(va, vb)]
+            norm = math.sqrt(sum(map(mul, target, target)))
+            if norm > 0.0:
+                target = [x / norm for x in target]
+            best = None
+            for m in range(len(vecs)):
+                vm = vecs[m]
+                if vm is None or not prompts[m] or prompts[m] in used:
+                    continue
+                sc = dot_fn(target, vm)
+                if best is None or sc > best[0]:
+                    best = (sc, m)
+            if best is None:
+                break
+            path.append(best[1])
+            used.add(prompts[best[1]])
+        path.append(b)
+        return path if len(path) > 2 else None
+
     def _mid_path(self, a, b):
         if self._norm_img_vecs[a] is None or self._norm_img_vecs[b] is None:
             return None
+        if FALLBACK_MODE == "interp":
+            return self._interp_path(a, b)
         used = {self._prompts_cache[a], self._prompts_cache[b]}
         mid = self._best_between(a, b, used)
         if mid is None:
