@@ -25,11 +25,11 @@ LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "thresh"
 TAU = 0.68
-THRESH_COST = "lin"  
+THRESH_COST = "ang"  
 N_SIDE = 150
 N_MID = 3
 ALL_NODES = True  
-FALLBACK_MODE = "chain"
+FALLBACK_MODE = "chain"  
 W_TXT = 0.0
 N_MID_CANDIDATES = 600
 W_MIN = 1.0
@@ -476,6 +476,28 @@ class RecommenderSystem:
         mid = self._best_between(a, b, used)
         if mid is None:
             return None
+        if FALLBACK_MODE == "bisect":
+            # centro, y una intermedia en cada mitad
+            used.add(self._prompts_cache[mid])
+            left = self._best_between(a, mid, used)
+            if left is not None:
+                used.add(self._prompts_cache[left])
+            right = self._best_between(mid, b, used)
+            path = [a] + ([left] if left is not None else []) + [mid]
+            path += ([right] if right is not None else []) + [b]
+            return path
+        if FALLBACK_MODE == "chain_a":
+            # como "chain" pero las siguientes intermedias van hacia el origen
+            path = [a, mid, b]
+            cur = mid
+            for _ in range(N_MID - 1):
+                used.add(self._prompts_cache[cur])
+                nxt = self._best_between(a, cur, used)
+                if nxt is None:
+                    break
+                path.insert(1, nxt)
+                cur = nxt
+            return path
         path = [a, mid, b]
         cur = mid
         for _ in range(N_MID - 1):
@@ -499,6 +521,8 @@ class RecommenderSystem:
         best = None  # (coste, camino)
         if THRESH_COST == "log":
             edge_cost = lambda sim: -math.log(min(sim, 0.999999))
+        elif THRESH_COST == "ang":
+            edge_cost = lambda sim: math.acos(min(sim, 0.999999))
         else:
             edge_cost = lambda sim: 1.0 - sim
 
