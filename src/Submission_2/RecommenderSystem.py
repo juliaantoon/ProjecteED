@@ -25,9 +25,10 @@ LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "thresh"
 TAU = 0.68
-THRESH_COST = "lin" 
+THRESH_COST = "lin"  
 N_SIDE = 150
 N_MID = 3
+ALL_NODES = True  
 FALLBACK_MODE = "chain"  
 W_TXT = 0.0
 N_MID_CANDIDATES = 600
@@ -509,7 +510,7 @@ class RecommenderSystem:
         best2 = None
         for m in range(len(vecs)):
             vm = vecs[m]
-            if vm is None or not prompts[m] or m == a or m == b:
+            if vm is None or m == a or m == b or (not ALL_NODES and not prompts[m]):
                 continue
             x = dot_fn(va, vm)
             y = dot_fn(vb, vm)
