@@ -8,17 +8,13 @@ y generar caminos de transicion.
 
 Fase 2: find_similar_images()
 Fase 3: find_transition_prompts()
-
-Version vectorizada con numpy: todos los productos escalares se hacen
-con multiplicaciones de matrices en vez de bucles en Python puro.
 """
 import json
 import math
 import re
 import heapq
 from operator import mul
-
-import numpy as np
+from collections import defaultdict
 
 # Parametros de configuracion
 K_GRAPH = 18
@@ -29,20 +25,23 @@ LEN_PENALTY = 0.025
 SYMMETRIC = True
 P3_MODE = "thresh"
 TAU = 0.68
-THRESH_COST = "ang"
+THRESH_COST = "ang"  
 N_SIDE = 150
 N_MID = 3
-ALL_NODES = True
-FALLBACK_MODE = "chain"   # "chain" | "chain_a" | "bisect"
+ALL_NODES = True  
+FALLBACK_MODE = "chain"  
+W_TXT = 0.0
+N_MID_CANDIDATES = 600
 W_MIN = 1.0
 W_SUM = 0.1
 REPRO_K = 10
 REPRO_SYM = True
 REPRO_COST = "linear"
 
+N_TOP_DIMS = 12
+N_CANDIDATES = 400
 K_STORED = 18
 PRECOMPUTED_TOPK = 10
-BLOCK = 1000              # filas por bloque en la multiplicacion de matrices
 
 STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'by',
@@ -84,12 +83,12 @@ class RecommenderSystem:
         self._key_to_idx = {}
         self._uuid_to_idx = {}
         self._idx_to_uuid = {}
-        self._M = None            # matriz (n x dim) de vectores normalizados
-        self._valid = None        # mascara: tiene embedding de imagen
-        self._has_prompt = None   # mascara: tiene prompt no vacio
+        self._norm_img_vecs = []
+        self._norm_txt_vecs = []
         self._prompts_cache = []
         self._words_cache = []
         self._wlen = []
+        self._dim_buckets = defaultdict(list)
         self._graph = None
         self._repro_graph = None
         self._neighbors = None
@@ -101,6 +100,11 @@ class RecommenderSystem:
         if not text or text == "None":
             return set()
         return {w for w in _WORD_RE.findall(text.lower()) if w not in STOP_WORDS}
+
+    @staticmethod
+    def _top_dims_signed(vec, n_dims=N_TOP_DIMS):
+        indexed = [(abs(val), idx, 1 if val >= 0.0 else -1) for idx, val in enumerate(vec)]
+        return [(idx, sign) for _, idx, sign in heapq.nlargest(n_dims, indexed)]
 
     def _register_id_mappings(self):
         if self.image_id is None:
@@ -139,42 +143,44 @@ class RecommenderSystem:
 
         n = len(self._keys)
         if n == 0:
-            self._M = np.zeros((0, 1), dtype=np.float32)
-            self._valid = np.zeros(0, dtype=bool)
-            self._has_prompt = np.zeros(0, dtype=bool)
             self._preprocessed = True
             return
 
+        self._norm_img_vecs = [None] * n
+        self._norm_txt_vecs = [None] * n
         self._prompts_cache = [""] * n
         self._words_cache = [frozenset() for _ in range(n)]
-
-        dim = next(
-            (len(v["image_embedding"]) for v in self.vectors.values()
-             if v.get("image_embedding")),
-            1,
-        )
-        M = np.zeros((n, dim), dtype=np.float32)
-        valid = np.zeros(n, dtype=bool)
+        self._dim_buckets.clear()
 
         for i, key in enumerate(self._keys):
             prompt_str = self._get_prompt_by_idx(i)
             self._prompts_cache[i] = prompt_str
             self._words_cache[i] = frozenset(self._extract_words(prompt_str))
 
+            raw_txt = self.vectors[key].get("text_embedding")
+            if raw_txt:
+                tn = math.sqrt(sum(map(mul, raw_txt, raw_txt)))
+                if tn > 0.0:
+                    inv_tn = 1.0 / tn
+                    self._norm_txt_vecs[i] = tuple(x * inv_tn for x in raw_txt)
+
             raw_vec = self.vectors[key].get("image_embedding")
-            if raw_vec and len(raw_vec) == dim:
-                M[i] = raw_vec
-                valid[i] = True
+            if not raw_vec:
+                continue
 
-        norms = np.linalg.norm(M, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        M /= norms
+            norm = math.sqrt(sum(map(mul, raw_vec, raw_vec)))
+            if norm > 0.0:
+                inv_norm = 1.0 / norm
+                norm_vec = tuple(x * inv_norm for x in raw_vec)
+            else:
+                norm_vec = tuple(0.0 for _ in raw_vec)
 
-        self._M = M
-        self._valid = valid
-        self._has_prompt = np.array([bool(p) for p in self._prompts_cache], dtype=bool)
+            self._norm_img_vecs[i] = norm_vec
+
+            for d, sign in self._top_dims_signed(norm_vec):
+                self._dim_buckets[(d, sign)].append(i)
+
         self._wlen = [len(w) for w in self._words_cache]
-
         self._build_neighbors()
         self._build_similarity_graph()
         self._preprocessed = True
@@ -190,37 +196,45 @@ class RecommenderSystem:
             return dot / (norm_a * norm_b)
         return 0.0
 
+    @staticmethod
+    def _dot_normalized(v1, v2):
+        return sum(map(mul, v1, v2))
+
     def _build_neighbors(self):
-        """Vecinos exactos de cada nodo, por bloques con multiplicacion de matrices."""
         if self._neighbors is not None:
             return
 
         n = len(self._keys)
-        M, valid = self._M, self._valid
         self._neighbors = [[] for _ in range(n)]
         self._topk = {}
+        vecs = self._norm_img_vecs
+        k_store = max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH)
+        dot_fn = self._dot_normalized
+        buckets = self._dim_buckets
 
-        k_store = min(max(K_STORED, PRECOMPUTED_TOPK, K_GRAPH), n - 1)
-        if k_store <= 0:
-            return
+        for i in range(n):
+            v_i = vecs[i]
+            if v_i is None:
+                continue
 
-        for s in range(0, n, BLOCK):
-            e = min(s + BLOCK, n)
-            S = M[s:e] @ M.T
-            S[:, ~valid] = -np.inf
-            S[np.arange(e - s), np.arange(s, e)] = -np.inf
-            part = np.argpartition(-S, k_store - 1, axis=1)[:, :k_store]
+            cand_counts = defaultdict(int)
+            for d, sign in self._top_dims_signed(v_i):
+                for c in buckets.get((d, sign), ()):
+                    if c != i:
+                        cand_counts[c] += 1
 
-            for r in range(e - s):
-                i = s + r
-                if not valid[i]:
-                    continue
-                cand = part[r]
-                sims = S[r, cand]
-                order = np.argsort(-sims)
-                nbrs = [(float(sims[o]), int(cand[o])) for o in order if sims[o] > -np.inf]
-                self._neighbors[i] = nbrs
-                self._topk[i] = [c for _, c in nbrs[:PRECOMPUTED_TOPK]]
+            if len(cand_counts) >= k_store:
+                candidates = heapq.nlargest(N_CANDIDATES, cand_counts.keys(), key=cand_counts.__getitem__)
+            else:
+                candidates = [j for j in range(n) if j != i]
+
+            nbrs = heapq.nlargest(
+                k_store,
+                ((dot_fn(v_i, vecs[c]), c) for c in candidates if vecs[c] is not None),
+                key=lambda x: x[0]
+            )
+            self._neighbors[i] = nbrs
+            self._topk[i] = [c for _, c in nbrs[:PRECOMPUTED_TOPK]]
 
     def _ids_from_indexes(self, idx_list, use_image_id_format):
         result_ids = []
@@ -239,7 +253,9 @@ class RecommenderSystem:
         q_idx = self._resolve_to_idx(query_uuid)
         if q_idx is None or k <= 0:
             return gallery
-        if not self._valid[q_idx]:
+
+        q_vec = self._norm_img_vecs[q_idx]
+        if q_vec is None:
             return gallery
 
         use_image_id_format = (
@@ -252,18 +268,22 @@ class RecommenderSystem:
             gallery.images = self._ids_from_indexes(pre[:k], use_image_id_format)
             return gallery
 
-        sims = self._M @ self._M[q_idx]
-        sims[~self._valid] = -np.inf
-        sims[q_idx] = -np.inf
+        candidate_counts = defaultdict(int)
+        for d, sign in self._top_dims_signed(q_vec, 14):
+            for cand_idx in self._dim_buckets.get((d, sign), ()):
+                if cand_idx != q_idx:
+                    candidate_counts[cand_idx] += 1
 
-        k_eff = min(k, len(sims) - 1)
-        if k_eff <= 0:
-            return gallery
-        top = np.argpartition(-sims, k_eff - 1)[:k_eff]
-        top = top[np.argsort(-sims[top])]
-        top = [int(i) for i in top if sims[i] > -np.inf]
+        if len(candidate_counts) >= k:
+            candidates = heapq.nlargest(450, candidate_counts.keys(), key=candidate_counts.__getitem__)
+        else:
+            candidates = [i for i in range(len(self._keys)) if i != q_idx]
 
-        gallery.images = self._ids_from_indexes(top, use_image_id_format)
+        vecs = self._norm_img_vecs
+        dot_fn = self._dot_normalized
+        scored = [(dot_fn(q_vec, vecs[c_idx]), c_idx) for c_idx in candidates if vecs[c_idx] is not None]
+        top_k = heapq.nlargest(k, scored, key=lambda item: item[0])
+        gallery.images = self._ids_from_indexes([idx for _, idx in top_k], use_image_id_format)
         return gallery
 
     @staticmethod
@@ -347,8 +367,7 @@ class RecommenderSystem:
                 else:
                     p = pen.get(v)
                     if p is None:
-                        # (antes ponia "-" en vez de "*": error)
-                        p = len(words[v] & endpoint_words) * DUP_PENALTY + wlen[v] * LEN_PENALTY
+                        p = len(words[v] & endpoint_words) - DUP_PENALTY + wlen[v] * LEN_PENALTY
                         pen[v] = p
                     nd = d + w + p
 
@@ -375,39 +394,90 @@ class RecommenderSystem:
             wb = gb.get(m)
             if wb is None or m == a or m == b:
                 continue
-            p = len(self._words_cache[m] & ends) * DUP_PENALTY + self._wlen[m] * LEN_PENALTY
+            p = len(self._words_cache[m] & ends) - DUP_PENALTY + self._wlen[m] * LEN_PENALTY
             c = wa + wb + p
             if best is None or c < best[0]:
                 best = (c, m)
         return [a, best[1], b] if best else None
 
-    def _best_between(self, a, b, used):
-        """Mejor nodo intermedio entre a y b: maximiza W_MIN*min(sa,sb) + W_SUM*(sa+sb)."""
-        M = self._M
-        prompts = self._prompts_cache
-        sa = M @ M[a]
-        sb = M @ M[b]
-        score = W_MIN * np.minimum(sa, sb) + W_SUM * (sa + sb)
-        score[~self._valid] = -np.inf
-        score[~self._has_prompt] = -np.inf
-        score[a] = -np.inf
-        score[b] = -np.inf
+    def _mid_candidates(self, a, b):
+        """Preseleccio amb els buckets, per no recorrer totes les imatges."""
+        va, vb = self._norm_img_vecs[a], self._norm_img_vecs[b]
+        v_mid = [x + y for x, y in zip(va, vb)]
+        counts = defaultdict(int)
+        for vec, n_dims in ((v_mid, 48), (va, 14), (vb, 14)):
+            for key in self._top_dims_signed(vec, n_dims):
+                for c in self._dim_buckets.get(key, ()):
+                    counts[c] += 1
+        return heapq.nlargest(N_MID_CANDIDATES, counts, key=counts.__getitem__)
 
-        for i in np.argsort(-score):
-            if score[i] == -np.inf:
-                break
-            if prompts[i] not in used:
-                return int(i)
+    def _best_between(self, a, b, used):
+        vecs = self._norm_img_vecs
+        txts = self._norm_txt_vecs
+        prompts = self._prompts_cache
+        dot_fn = self._dot_normalized
+        va, vb = vecs[a], vecs[b]
+        ta, tb = txts[a], txts[b]
+
+        # si la preseleccio no dona cap resultat, es recorren totes
+        for candidates in (self._mid_candidates(a, b), range(len(vecs))):
+            best = None
+            for m in candidates:
+                vm = vecs[m]
+                if vm is None or not prompts[m] or prompts[m] in used:
+                    continue
+                sa = dot_fn(va, vm)
+                sb = dot_fn(vb, vm)
+                if W_TXT and ta and tb and txts[m]:
+                    sa += W_TXT * dot_fn(ta, txts[m])
+                    sb += W_TXT * dot_fn(tb, txts[m])
+                s = W_MIN * (sa if sa < sb else sb) + W_SUM * (sa + sb)
+                if best is None or s > best[0]:
+                    best = (s, m)
+            if best is not None:
+                return best[1]
         return None
 
+    def _interp_path(self, a, b):
+        """N_MID intermedias repartidas a distancias iguales entre origen y destino."""
+        vecs = self._norm_img_vecs
+        prompts = self._prompts_cache
+        va, vb = vecs[a], vecs[b]
+        dot_fn = self._dot_normalized
+        used = {prompts[a], prompts[b]}
+        path = [a]
+        for k in range(1, N_MID + 1):
+            t = k / (N_MID + 1.0)
+            target = [(1.0 - t) * x + t * y for x, y in zip(va, vb)]
+            norm = math.sqrt(sum(map(mul, target, target)))
+            if norm > 0.0:
+                target = [x / norm for x in target]
+            best = None
+            for m in range(len(vecs)):
+                vm = vecs[m]
+                if vm is None or not prompts[m] or prompts[m] in used:
+                    continue
+                sc = dot_fn(target, vm)
+                if best is None or sc > best[0]:
+                    best = (sc, m)
+            if best is None:
+                break
+            path.append(best[1])
+            used.add(prompts[best[1]])
+        path.append(b)
+        return path if len(path) > 2 else None
+
     def _mid_path(self, a, b):
-        if not (self._valid[a] and self._valid[b]):
+        if self._norm_img_vecs[a] is None or self._norm_img_vecs[b] is None:
             return None
+        if FALLBACK_MODE == "interp":
+            return self._interp_path(a, b)
         used = {self._prompts_cache[a], self._prompts_cache[b]}
         mid = self._best_between(a, b, used)
         if mid is None:
             return None
         if FALLBACK_MODE == "bisect":
+            # centro, y una intermedia en cada mitad
             used.add(self._prompts_cache[mid])
             left = self._best_between(a, mid, used)
             if left is not None:
@@ -417,6 +487,7 @@ class RecommenderSystem:
             path += ([right] if right is not None else []) + [b]
             return path
         if FALLBACK_MODE == "chain_a":
+            # como "chain" pero las siguientes intermedias van hacia el origen
             path = [a, mid, b]
             cur = mid
             for _ in range(N_MID - 1):
@@ -438,63 +509,59 @@ class RecommenderSystem:
             cur = nxt
         return path
 
-    @staticmethod
-    def _thresh_edge_cost(s):
-        """Coste de arista (vale para escalares y arrays)."""
-        if THRESH_COST == "log":
-            return -np.log(np.clip(s, 1e-6, 0.999999))
-        if THRESH_COST == "ang":
-            return np.arccos(np.clip(s, -1.0, 0.999999))
-        return 1.0 - s
-
     def _thresh_path(self, a, b, tau):
-        """Camino mas barato en el grafo de umbral: arista si sim >= tau.
+        """Camino mas barato en el grafo de umbral: arista si sim >= tau, coste 1 - sim.
         Se evaluan caminos de 2, 3 y 4 nodos; devuelve None si no hay ninguno."""
-        M = self._M
-        if not (self._valid[a] and self._valid[b]):
+        vecs = self._norm_img_vecs
+        prompts = self._prompts_cache
+        va, vb = vecs[a], vecs[b]
+        if va is None or vb is None:
             return None
-        ec = self._thresh_edge_cost
-
-        sa = M @ M[a]
-        sb = M @ M[b]
-
-        ok = self._valid.copy()
-        ok[a] = False
-        ok[b] = False
-        if not ALL_NODES:
-            ok &= self._has_prompt
-
+        dot_fn = self._dot_normalized
         best = None  # (coste, camino)
+        if THRESH_COST == "log":
+            edge_cost = lambda sim: -math.log(min(sim, 0.999999))
+        elif THRESH_COST == "ang":
+            edge_cost = lambda sim: math.acos(min(sim, 0.999999))
+        else:
+            edge_cost = lambda sim: 1.0 - sim
 
-        # a - b directo
-        sab = float(M[a] @ M[b])
+        sab = dot_fn(va, vb)
         if sab >= tau:
-            best = (float(ec(sab)), [a, b])
+            best = (edge_cost(sab), [a, b])
 
-        # a - m - b
-        both = np.flatnonzero(ok & (sa >= tau) & (sb >= tau))
-        if both.size:
-            c2 = ec(sa[both]) + ec(sb[both])
-            k = int(np.argmin(c2))
-            if best is None or c2[k] < best[0]:
-                best = (float(c2[k]), [a, int(both[k]), b])
+        side_a, side_b = [], []
+        best2 = None
+        for m in range(len(vecs)):
+            vm = vecs[m]
+            if vm is None or m == a or m == b or (not ALL_NODES and not prompts[m]):
+                continue
+            x = dot_fn(va, vm)
+            y = dot_fn(vb, vm)
+            if x >= tau:
+                side_a.append((x, m))
+            if y >= tau:
+                side_b.append((y, m))
+                if x >= tau:
+                    c2 = edge_cost(x) + edge_cost(y)
+                    if best2 is None or c2 < best2[0]:
+                        best2 = (c2, m)
+        if best2 is not None:
+            if best is None or best2[0] < best[0]:
+                best = (best2[0], [a, best2[1], b])
 
-        # a - i - j - b
-        ia = np.flatnonzero(ok & (sa >= tau))
-        ib = np.flatnonzero(ok & (sb >= tau))
-        if ia.size > N_SIDE:
-            ia = ia[np.argpartition(-sa[ia], N_SIDE - 1)[:N_SIDE]]
-        if ib.size > N_SIDE:
-            ib = ib[np.argpartition(-sb[ib], N_SIDE - 1)[:N_SIDE]]
-        if ia.size and ib.size:
-            Z = M[ia] @ M[ib].T
-            cost = ec(sa[ia])[:, None] + ec(Z) + ec(sb[ib])[None, :]
-            cost[Z < tau] = np.inf
-            cost[ia[:, None] == ib[None, :]] = np.inf
-            r, c = np.unravel_index(int(np.argmin(cost)), cost.shape)
-            if np.isfinite(cost[r, c]) and (best is None or cost[r, c] < best[0]):
-                best = (float(cost[r, c]), [a, int(ia[r]), int(ib[c]), b])
-
+        side_a = heapq.nlargest(N_SIDE, side_a)
+        side_b = heapq.nlargest(N_SIDE, side_b)
+        for x, i in side_a:
+            vi = vecs[i]
+            for y, j in side_b:
+                if i == j:
+                    continue
+                z = dot_fn(vi, vecs[j])
+                if z >= tau:
+                    cost = edge_cost(x) + edge_cost(z) + edge_cost(y)
+                    if best is None or cost < best[0]:
+                        best = (cost, [a, i, j, b])
         return best[1] if best else None
 
     def _build_repro_graph(self):
