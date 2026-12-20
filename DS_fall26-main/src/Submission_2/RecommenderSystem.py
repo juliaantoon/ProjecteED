@@ -1,3 +1,22 @@
+# -*- coding: utf-8 -*-
+"""
+RecommenderSystem.py - Student Template for Image Recommendation System
+
+This class implements the recommendation system for Phase 2 and Phase 3 of the
+project.
+It uses CLIP embeddings to find similar images and generate transition paths.
+
+IMPORTANT NOTES FOR STUDENTS:
+- Fill in the methods below with your own implementation
+- Keep the method signatures exactly as shown (parameters and return types)
+- You can add helper methods if needed
+- The cosine_similarity function is provided for your convenience
+
+
+Phases:
+- Phase 2: find_similar_images() - Find k most similar images
+- Phase 3: find_transition_prompts() - Find path connecting two images
+"""
 import heapq
 import json
 import math
